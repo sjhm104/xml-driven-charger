@@ -3,7 +3,7 @@
 响应规则：
     0x01 查询   -> 0x81，子类型不变，数据区取对应组缓冲区
     0x02 控制   -> 0x82，1 字节结果（0x01 成功 / 0x81 失败）
-    0x1A 写定值 -> 0x1A，回显组数据区（DTU 会逐点比较）
+    0x1A 写定值 -> 0x1A，回显本次写入的数据区（DTU 会逐点比较）
     0x1B 读定值 -> 0x1B，数据区取对应组缓冲区
     0x83 均浮充 -> 0x83，1 字节结果（兼容南瑞版 0x03 请求）
     0x1A/0x0C 恢复出厂 -> 0x1A，1 字节结果
@@ -61,9 +61,9 @@ class ProtocolEngine:
                 else:
                     group.data.append(value)
             self.last_note = (
-                f"写入定值 0x1B/{subtype:02X}，回显 {len(group.data)} 字节"
+                f"写入定值 0x1B/{subtype:02X}，回显 {len(frame.data)} 字节"
             )
-            return FrameCodec.build(addr, 0x1A, subtype, bytes(group.data))
+            return FrameCodec.build(addr, 0x1A, subtype, frame.data)
 
         if func == 0x1B:
             group = self.device.find(0x1B, subtype)

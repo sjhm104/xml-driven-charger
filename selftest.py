@@ -105,8 +105,14 @@ def main() -> int:
     check(len(write_frames) == 1 and write_frames[0].valid, "写请求帧解析通过")
     response = engine.handle(write_frames[0])
     assert response is not None
-    expected_write = "EB 90 0B 01 1A 01 00 18 12 5C 00 28 00 64 B4"
-    check(format_hex(response) == expected_write, "写响应原样回显 8 字节数据区")
+    check(
+        format_hex(response) == format_hex(write_request),
+        "0x1A01 6 字节写入只回显 6 字节",
+    )
+    check(
+        bytes(group.data[6:8]) == parse_hex("00 64"),
+        "写入时保留未写的剩余容量字段",
+    )
 
     print("== 控制/查询 ==")
     control_request = FrameCodec.extract(bytearray(parse_hex("EB 90 03 01 02 01 82")))[0]
