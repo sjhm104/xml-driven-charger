@@ -16,7 +16,6 @@ COMMON_DEFAULTS: dict[str, float] = {
     "活化放电截止电压": 4700.0,
     "寿命监测放电截止电压": 4700.0,
     "电池剩余报警容量": 0.0,
-    "电池剩余容量": 100.0,
     "活化间隔天数": 0.0,
     "寿命监测间隔天数": 0.0,
     "活化间隔时间": 0.0,
@@ -69,16 +68,6 @@ MODEL_DEFAULTS: dict[str, dict[str, float]] = {
     },
 }
 
-# 已知组的完整协议布局；用于补齐 XML 未定义、但协议应答必须有的字段。
-GROUP_LAYOUTS: dict[int, list[tuple[str, float]]] = {
-    0x1B01: [
-        ("电池容量", 24.0),
-        ("活化放电截止电压", 4700.0),
-        ("电池剩余报警容量", 0.0),
-        ("电池剩余容量", 100.0),
-    ],
-}
-
 
 def detect_model(xml_stem: str) -> str:
     name = xml_stem.upper()
@@ -125,18 +114,8 @@ def apply_group_defaults(
     defaults: dict[str, float],
     formats: dict[str, PointFormat] | None = None,
 ) -> None:
-    """按协议布局和点名称写入出厂默认值。"""
+    """按 XML 点名称写入出厂默认值，不额外扩展数据区。"""
     formats = formats or {}
-
-    layout = GROUP_LAYOUTS.get(group.fun_type)
-    if layout:
-        size = max(len(group.data), len(layout) * 2)
-        if size > len(group.data):
-            group.data.extend(b"\x00" * (size - len(group.data)))
-        for index, (name, fallback) in enumerate(layout):
-            value = defaults.get(name, fallback)
-            raw = int(round(value))
-            group.data[index * 2 : index * 2 + 2] = raw.to_bytes(2, "big")
 
     for point in group.points:
         value = defaults.get(point.name)

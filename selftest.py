@@ -74,10 +74,10 @@ def main() -> int:
     assert group is not None
     check(not group.read_seen, "定值组默认未读（等待 0x1B 请求）")
     apply_group_defaults(group, protocol_defaults)
-    check(len(group.data) == 8, f"0x1B/01 数据区长度 = {len(group.data)}")
+    check(len(group.data) == 6, f"0x1B/01 数据区长度 = {len(group.data)}")
     check(
-        format_hex(bytes(group.data)) == "00 18 12 5C 00 00 00 64",
-        "协议默认值为 24AH / 47.00V / 不报警 / 100%",
+        format_hex(bytes(group.data)) == "00 18 12 5C 00 00",
+        "协议默认值为 24AH / 47.00V / 不报警",
     )
 
     print("== 回放 5 组真实 0x1B01 响应 ==")
@@ -108,10 +108,6 @@ def main() -> int:
     check(
         format_hex(response) == format_hex(write_request),
         "0x1A01 6 字节写入只回显 6 字节",
-    )
-    check(
-        bytes(group.data[6:8]) == parse_hex("00 64"),
-        "写入时保留未写的剩余容量字段",
     )
 
     print("== 控制/查询 ==")
@@ -172,8 +168,8 @@ def main() -> int:
         fix_defaults = defaults_for_xml(FIX_XML_PATH.stem)
         apply_group_defaults(fix_group, fix_defaults)
         check(
-            len(fix_group.data) == 8,
-            "协议默认值补齐为 8 字节（含剩余容量）",
+            len(fix_group.data) == 6,
+            "严格按 XML 保持 6 字节数据区",
         )
         fix_engine = ProtocolEngine(fix_device)
         response = fix_engine.handle(request)
@@ -182,10 +178,10 @@ def main() -> int:
             format_hex(response)
             == format_hex(
                 FrameCodec.build(
-                    1, 0x1B, 0x01, parse_hex("00 18 12 5C 00 00 00 64")
+                    1, 0x1B, 0x01, parse_hex("00 18 12 5C 00 00")
                 )
             ),
-            "WTJND.xml 回出协议默认 0x1B01",
+            "WTJND.xml 严格按 XML 回 0x1B01",
         )
     else:
         print(f"  SKIP 未找到 {FIX_XML_PATH}")
