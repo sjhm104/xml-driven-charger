@@ -122,7 +122,7 @@ class BatteryConfigDialog(QDialog):
                 self.table.setItem(row, 0, name_item)
 
                 value_item = QTableWidgetItem("")
-                value_item.setToolTip("留空=默认；填写后按工程值写入")
+                value_item.setToolTip("留空=默认值")
                 self.table.setItem(row, 1, value_item)
                 self._point_rows.append((key, point, value_item))
 
