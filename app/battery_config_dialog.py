@@ -109,6 +109,8 @@ class BatteryConfigDialog(QDialog):
             for point in group.points:
                 if point.kind not in ("YC", "FIX") or point.inf <= 0:
                     continue
+                if point.kind == "FIX" and not point.can_read:
+                    continue
 
                 row = self.table.rowCount()
                 self.table.insertRow(row)

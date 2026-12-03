@@ -55,7 +55,8 @@ class ProtocolEngine:
                 self.last_note = f"未定义定值组 0x1B/{subtype:02X}，原样回显"
                 return FrameCodec.build(addr, 0x1A, subtype, frame.data)
 
-            for index, value in enumerate(frame.data):
+            write_len = group.write_length()
+            for index, value in enumerate(frame.data[:write_len]):
                 if index < len(group.data):
                     group.data[index] = value
                 else:
@@ -70,7 +71,14 @@ class ProtocolEngine:
             if group is None:
                 self.last_note = f"未定义定值组 0x1B/{subtype:02X}"
                 return None
-            return FrameCodec.build(addr, 0x1B, subtype, bytes(group.data))
+            read_len = group.read_length()
+            if read_len <= 0:
+                self.last_note = f"定值组 0x1B/{subtype:02X} 没有可读点"
+                return None
+            data = bytes(group.data[:read_len])
+            if len(data) < read_len:
+                data += b"\x00" * (read_len - len(data))
+            return FrameCodec.build(addr, 0x1B, subtype, data)
 
         # 0x83 标准版；0x03 南瑞版请求，统一回 0x83
         if func in (0x83, 0x03):

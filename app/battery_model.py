@@ -238,6 +238,8 @@ def apply_point_values(
                 continue
             if point.kind not in ("YC", "FIX") or point.inf <= 0:
                 continue
+            if point.kind == "FIX" and not point.can_read:
+                continue
 
             fmt = formats.get(key, PointFormat())
             try:
@@ -301,6 +303,8 @@ def apply_snapshot(
                 continue
 
             if point.kind not in ("YC", "FIX") or point.inf <= 0:
+                continue
+            if point.kind == "FIX" and not point.can_read:
                 continue
 
             fmt = formats.get(point_key(point), PointFormat())

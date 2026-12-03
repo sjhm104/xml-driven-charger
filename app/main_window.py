@@ -780,6 +780,8 @@ class MainWindow(QMainWindow):
             for point in group.points:
                 if point.kind not in ("YC", "FIX") or point.inf <= 0:
                     continue
+                if point.kind == "FIX" and not point.can_read:
+                    continue
                 key = point_key(point)
                 if point.kind == "YC":
                     role = role_for_point(point)
@@ -901,6 +903,8 @@ class MainWindow(QMainWindow):
             for point in group.points:
                 if point.kind != "FIX":
                     continue
+                if not point.can_read:
+                    continue
                 value = point_values.get(point_key(point))
                 if value is None:
                     value = self._protocol_defaults.get(point.name)
@@ -912,6 +916,8 @@ class MainWindow(QMainWindow):
             return
         for point in group.points:
             if point.kind != "FIX" or point.inf <= 0:
+                continue
+            if not point.can_read:
                 continue
             raw = self._read_point_bytes(group, point)
             try:
@@ -1605,6 +1611,8 @@ class MainWindow(QMainWindow):
             note_parts.append(f"ID={point.ied_dot}")
         if point.kind == "FIX" and point.value_type:
             note_parts.append(f"ValueType={point.value_type}")
+        if point.kind == "FIX" and point.access != "RW":
+            note_parts.append(f"Access={point.access}")
 
         coefficient_editable = (
             point.kind == "FIX"

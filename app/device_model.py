@@ -44,6 +44,16 @@ def format_hex(data: bytes) -> str:
     return data.hex(" ").upper()
 
 
+def parse_access(value: str) -> str:
+    """解析 DataReference 的读写属性；空/未知按 RW。"""
+    token = (value or "").split(";")[0].split(",")[0].strip().upper()
+    if token in ("R", "RO", "READ"):
+        return "R"
+    if token in ("W", "WO", "WRITE"):
+        return "W"
+    return "RW"
+
+
 @dataclass
 class Point:
     kind: str
@@ -56,6 +66,15 @@ class Point:
     ied_dot: str = ""
     value_type: str = ""
     enable: bool = True
+    access: str = "RW"  # R=只读，W=只写，RW=读写
+
+    @property
+    def can_read(self) -> bool:
+        return self.access in ("R", "RW")
+
+    @property
+    def can_write(self) -> bool:
+        return self.access in ("W", "RW")
 
     @property
     def key(self) -> tuple[int, int]:
@@ -99,6 +118,22 @@ class Group:
         kind = KIND_NAMES.get(self.kind, self.kind)
         first = self.points[0].name if self.points else "无点定义"
         return f"0x{self.fun_type:04X}  {kind}  {first}"
+
+    def read_length(self) -> int:
+        ends = [
+            point.fun + point.inf
+            for point in self.points
+            if point.kind == "FIX" and point.can_read and point.inf > 0
+        ]
+        return max(ends, default=0)
+
+    def write_length(self) -> int:
+        ends = [
+            point.fun + point.inf
+            for point in self.points
+            if point.kind == "FIX" and point.can_write and point.inf > 0
+        ]
+        return max(ends, default=0)
 
 
 class DeviceModel:
@@ -173,6 +208,11 @@ class DeviceModel:
                     transcoe = self._float_attr(el, "Transcoe", 1.0)
                     if factor == 1.0:
                         factor = transcoe
+                access = (
+                    parse_access(el.get("DataReference") or "")
+                    if kind == "FIX"
+                    else "RW"
+                )
 
                 point = Point(
                     kind=kind,
@@ -184,6 +224,7 @@ class DeviceModel:
                     factor=factor,
                     ied_dot=ied_dot,
                     value_type=value_type,
+                    access=access,
                 )
 
                 key = (group_no, entry_no)

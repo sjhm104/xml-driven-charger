@@ -81,6 +81,10 @@ def main() -> int:
     )
 
     print("== 回放 5 组真实 0x1B01 响应 ==")
+    # 真实帧比当前 3 行 XML 多一个只读“电池剩余容量”，回放时临时补上
+    group.points.append(
+        Point("FIX", "电池剩余容量", 0x1B, 0x01, 6, 2, access="R")
+    )
     codec = FrameCodec()
     engine = ProtocolEngine(device)
     request_buf = bytearray(parse_hex(REQUEST_READ_0B01))
@@ -472,6 +476,61 @@ def main() -> int:
             format_hex(bytes(multi_device.find(0x1B, 0x02).data))
             == "00 3C 00 64",
             "0x1A02 写入后组数据更新",
+        )
+
+    print("== DataReference 读写属性 ==")
+    access_xml = """<?xml version="1.0" encoding="GB2312"?>
+<IEDDefine><FixValDefine Count="5">
+<FixValDefine0 Id="0" GroupNo="27" EntryNo="1" FUN="0" INF="2" Name="电池容量" ValueType="4" Enable="1"/>
+<FixValDefine1 Id="1" GroupNo="27" EntryNo="1" FUN="2" INF="2" Name="活化放电截止电压" ValueType="6" Enable="1"/>
+<FixValDefine2 Id="2" GroupNo="27" EntryNo="1" FUN="4" INF="2" Name="电池剩余报警容量" ValueType="4" Enable="1"/>
+<FixValDefine3 Id="3" GroupNo="27" EntryNo="1" FUN="6" INF="2" DataReference="R" Name="电池剩余容量" ValueType="4" Enable="1"/>
+<FixValDefine4 Id="10" GroupNo="27" EntryNo="2" FUN="0" INF="2" DataReference="W" Name="只写参数" ValueType="4" Enable="1"/>
+</FixValDefine></IEDDefine>"""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        access_path = Path(temp_dir) / "ACCESS.xml"
+        access_path.write_text(access_xml, encoding="gb18030")
+        access_device = DeviceModel()
+        access_device.load_xml(access_path)
+        g1 = access_device.find(0x1B, 0x01)
+        g2 = access_device.find(0x1B, 0x02)
+        assert g1 is not None and g2 is not None
+        check(
+            [p.access for p in g1.points] == ["RW", "RW", "RW", "R"],
+            "DataReference R/RW 解析",
+        )
+        check(g1.read_length() == 8 and g1.write_length() == 6, "读写组长度")
+        check(g2.read_length() == 0 and g2.write_length() == 2, "只写组长度")
+        apply_group_defaults(g1, defaults_for_xml(access_path.stem))
+        check(
+            g1.data.hex() == "0018125c00000064",
+            "只读剩余容量默认 100",
+        )
+        access_engine = ProtocolEngine(access_device)
+        read_1 = FrameCodec.build(1, 0x1B, 0x01)
+        response_1 = access_engine.handle(
+            FrameCodec.extract(bytearray(read_1))[0]
+        )
+        check(
+            response_1 is not None
+            and len(response_1[6:-1]) == 8,
+            "0x1B01 返回可读 8 字节",
+        )
+        read_2 = FrameCodec.build(1, 0x1B, 0x02)
+        check(
+            access_engine.handle(
+                FrameCodec.extract(bytearray(read_2))[0]
+            )
+            is None,
+            "只写组不响应 0x1B",
+        )
+        write_2 = FrameCodec.build(1, 0x1A, 0x02, parse_hex("12 34"))
+        check(
+            access_engine.handle(
+                FrameCodec.extract(bytearray(write_2))[0]
+            )
+            == write_2,
+            "只写组 0x1A 正常回显",
         )
 
     print("\nALL TESTS PASSED")
