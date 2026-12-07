@@ -66,6 +66,7 @@ MODEL_DEFAULTS: dict[str, dict[str, float]] = {
         "活化放电截止电压": 4600.0,
         "电池剩余报警容量": 0.0,
         "活化间隔天数": 90.0,
+        "切换延时时间": 120.0,
     },
 }
 
@@ -110,6 +111,22 @@ def _write_raw(
     group.data[point.fun : end] = data
 
 
+def default_for_point(
+    name: str, defaults: dict[str, float]
+) -> float | None:
+    """按名称找默认值；支持“配置活化间隔天数”匹配“活化间隔天数”。"""
+    if name in defaults:
+        return defaults[name]
+    matches = [
+        (len(key), value)
+        for key, value in defaults.items()
+        if key and key in name
+    ]
+    if not matches:
+        return None
+    return max(matches, key=lambda item: item[0])[1]
+
+
 def apply_group_defaults(
     group: Group,
     defaults: dict[str, float],
@@ -119,6 +136,6 @@ def apply_group_defaults(
     formats = formats or {}
 
     for point in group.points:
-        value = defaults.get(point.name)
+        value = default_for_point(point.name, defaults)
         if value is not None:
             _write_raw(group, point, value, formats)

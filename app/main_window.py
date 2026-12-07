@@ -58,7 +58,11 @@ from app.paths import app_root
 from app.point_format_store import load_formats, point_key, save_formats
 from app.preset_store import apply_preset, load_preset, save_preset
 from app.protocol_engine import ProtocolEngine
-from app.protocol_defaults import apply_group_defaults, defaults_for_xml
+from app.protocol_defaults import (
+    apply_group_defaults,
+    default_for_point,
+    defaults_for_xml,
+)
 from app.xml_validator import validate_device
 
 CATEGORY_ORDER = ["YC", "YX", "YK", "FIX"]
@@ -780,8 +784,6 @@ class MainWindow(QMainWindow):
             for point in group.points:
                 if point.kind not in ("YC", "FIX") or point.inf <= 0:
                     continue
-                if point.kind == "FIX" and not point.can_read:
-                    continue
                 key = point_key(point)
                 if point.kind == "YC":
                     role = role_for_point(point)
@@ -799,7 +801,7 @@ class MainWindow(QMainWindow):
                         continue
                     continue
 
-                raw_default = self._protocol_defaults.get(point.name)
+                raw_default = default_for_point(point.name, self._protocol_defaults)
                 if raw_default is None:
                     continue
                 fmt = self._format_for(point)
@@ -907,7 +909,7 @@ class MainWindow(QMainWindow):
                     continue
                 value = point_values.get(point_key(point))
                 if value is None:
-                    value = self._protocol_defaults.get(point.name)
+                    value = default_for_point(point.name, self._protocol_defaults)
                 if value is not None:
                     self._apply_model_setting(point.name, value)
 
