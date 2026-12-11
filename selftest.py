@@ -27,11 +27,17 @@ from app.point_format_store import load_formats, point_key, save_formats
 from app.protocol_engine import ProtocolEngine
 from app.protocol_defaults import apply_group_defaults, defaults_for_xml
 from app.preset_store import apply_preset, collect_preset, load_preset, save_preset
+from app.modbus_codec import ModbusCodec, crc16
+from app.modbus_engine import ModbusEngine
+from app.modbus_model import ModbusModel, apply_modbus_snapshot
 from app.xml_validator import validate_device
 
 XML_PATH = Path(r"E:\充电机\充电机参考装置类型表\DMP2219_Pow_CQ1000WTJND.xml")
 FIX_XML_PATH = Path(
     r"E:\充电机\增加定值读写\备份\mnt\Config\IEDDefine\WTJND.xml"
+)
+MODBUS_XML_PATH = Path(
+    r"E:\充电机\充电机参考装置类型表\充电机\.xml文件\D30I-CQ1000WT24P48P220MD.xml"
 )
 
 # 用户用实物抓到的 5 组 0x1B01 报文（第 2/4/5 组与第 1/3 组重复）
@@ -532,6 +538,131 @@ def main() -> int:
             == write_2,
             "只写组 0x1A 正常回显",
         )
+
+    print("== Modbus RTU 上海版 ==")
+    check(MODBUS_XML_PATH.exists(), f"上海版 XML 存在: {MODBUS_XML_PATH}")
+    check(
+        crc16(bytes.fromhex("15 03 20 01 00 0B")) == 0x195D,
+        "Modbus CRC16 示例",
+    )
+    mb_model = ModbusModel()
+    mb_model.load_xml(MODBUS_XML_PATH)
+    check(len(mb_model.holding) == 30, "保持寄存器 30 个")
+    check(len(mb_model.coils) == 39, "线圈 39 个（32 状态 + 7 命令）")
+    check(
+        mb_model.find_holding(0x5001).value == 0x15
+        and mb_model.find_holding(0x5002).value == 12
+        and mb_model.find_holding(0x5003).value == 2300,
+        "配置默认值：地址 0x15 / 容量 12Ah / 截止 23.00V",
+    )
+
+    mb_engine = ModbusEngine(mb_model)
+    mb_model.coils[0x0012].value = 1  # 活化状态
+    status_req = bytes.fromhex("15 01 00 01 00 20 6F 06")
+    status_frame = ModbusCodec.extract(bytearray(status_req))[0]
+    check(status_frame.valid, "FC01 请求 CRC 正确")
+    status_resp = mb_engine.handle(status_frame)
+    check(
+        status_resp
+        == ModbusCodec.build(0x15, 0x01, bytes.fromhex("04 00 01 00 02")),
+        "FC01 16 位字应答",
+    )
+    mb_model.coil_word_mode = False
+    status_resp = mb_engine.handle(
+        ModbusCodec.extract(bytearray(status_req))[0]
+    )
+    check(
+        status_resp
+        == ModbusCodec.build(0x15, 0x01, bytes.fromhex("04 01 00 02 00")),
+        "FC01 标准线圈位应答",
+    )
+    mb_model.coil_word_mode = True
+
+    runtime_req = ModbusCodec.build(0x15, 3, bytes.fromhex("20 01 00 0B"))
+    runtime_resp = mb_engine.handle(
+        ModbusCodec.extract(bytearray(runtime_req))[0]
+    )
+    check(
+        runtime_resp is not None
+        and runtime_resp[2] == 0x16
+        and len(runtime_resp[3:-2]) == 22,
+        "FC03 运行参数 11 个寄存器",
+    )
+
+    config_req = ModbusCodec.build(0x15, 3, bytes.fromhex("50 01 00 09"))
+    config_resp = mb_engine.handle(
+        ModbusCodec.extract(bytearray(config_req))[0]
+    )
+    assert config_resp is not None
+    config_data = config_resp[3:-2]
+    config_values = [
+        int.from_bytes(config_data[i : i + 2], "big")
+        for i in range(0, len(config_data), 2)
+    ]
+    check(
+        config_values[:5] == [0x15, 12, 2300, 0, 10000],
+        "FC03 配置参数读取",
+    )
+
+    bad_crc = bytearray(
+        ModbusCodec.build(0x15, 3, bytes.fromhex("20 01 00 0B"))
+    )
+    bad_crc[-1] ^= 0xFF
+    bad_frame = ModbusCodec.extract(bytearray(bad_crc))[0]
+    check(not bad_frame.valid, "Modbus CRC 错误被识别")
+
+    illegal = mb_engine.handle(
+        ModbusCodec.extract(
+            bytearray(ModbusCodec.build(0x15, 3, bytes.fromhex("00 01 00 01")))
+        )[0]
+    )
+    check(
+        illegal is not None
+        and illegal[1] == 0x83
+        and illegal[2] == 0x02,
+        "非法寄存器返回异常码 0x02",
+    )
+
+    address_model = ModbusModel()
+    address_model.load_xml(MODBUS_XML_PATH)
+    address_engine = ModbusEngine(address_model)
+    address_req = ModbusCodec.build(
+        0x15, 6, bytes.fromhex("50 01 00 01")
+    )
+    address_resp = address_engine.handle(
+        ModbusCodec.extract(bytearray(address_req))[0]
+    )
+    check(
+        address_resp
+        == ModbusCodec.build(0x01, 6, bytes.fromhex("50 01 00 01")),
+        "0x06 写地址后按新地址应答",
+    )
+    check(address_model.address == 1, "从站地址变为 1")
+    check(
+        address_engine.handle(
+            ModbusCodec.extract(bytearray(address_req))[0]
+        )
+        is None,
+        "旧地址 0x15 不再响应",
+    )
+
+    command_req = ModbusCodec.build(1, 5, bytes.fromhex("60 01 FF 00"))
+    command_resp = address_engine.handle(
+        ModbusCodec.extract(bytearray(command_req))[0]
+    )
+    check(command_resp == command_req, "0x05 命令回显")
+    check(
+        address_engine.last_command == (0x6001, True),
+        "0x6001 活化启动命令识别",
+    )
+
+    address_model.find_holding(0x2001).manual = True
+    address_model.find_holding(0x2001).value = 12345
+    apply_modbus_snapshot(address_model, BatteryModel().snapshot())
+    check(
+        address_model.find_holding(0x2001).value == 12345,
+        "手动覆盖不被电池模型刷新",
+    )
 
     print("\nALL TESTS PASSED")
     return 0

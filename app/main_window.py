@@ -26,7 +26,9 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -63,6 +65,10 @@ from app.protocol_defaults import (
     default_for_point,
     defaults_for_xml,
 )
+from app.modbus_codec import ModbusCodec, ModbusFrame
+from app.modbus_engine import ModbusEngine
+from app.modbus_model import ModbusModel, apply_modbus_snapshot
+from app.modbus_panel import ModbusPanel
 from app.xml_validator import validate_device
 
 CATEGORY_ORDER = ["YC", "YX", "YK", "FIX"]
@@ -88,6 +94,9 @@ class MainWindow(QMainWindow):
         self.device = DeviceModel()
         self.engine = ProtocolEngine(self.device)
         self.address = 1
+        self.protocol_mode = "eb90"
+        self.modbus_model = ModbusModel()
+        self.modbus_engine = ModbusEngine(self.modbus_model)
         self._frame_records: list[dict] = []
 
         self.battery_config_path = self.data_dir / "battery_config.json"
@@ -175,20 +184,42 @@ class MainWindow(QMainWindow):
         self.reconnect_cb.setChecked(True)
         self.reconnect_cb.setToolTip("串口异常断开后每 2 秒尝试重新打开")
         self.reconnect_cb.setVisible(False)
+        top.addStretch(1)
 
-        top.addSpacing(10)
+        # 第二行：协议、地址、XML
+        top2 = QHBoxLayout()
+        top2.setSpacing(6)
 
+        top2.addWidget(QLabel("协议:"))
+        self.protocol_combo = QComboBox()
+        self.protocol_combo.addItem("EB90", "eb90")
+        self.protocol_combo.addItem("Modbus RTU", "modbus")
+        top2.addWidget(self.protocol_combo)
+
+        self.address_label = QLabel("地址:")
+        self.address_label.setVisible(False)
+        top2.addWidget(self.address_label)
+        self.address_spin = QSpinBox()
+        self.address_spin.setRange(1, 247)
+        self.address_spin.setValue(0x15)
+        self.address_spin.setPrefix("0x")
+        self.address_spin.setDisplayIntegerBase(16)
+        self.address_spin.setFixedWidth(70)
+        self.address_spin.setVisible(False)
+        top2.addWidget(self.address_spin)
+
+        top2.addSpacing(10)
         self.xml_name_label = QLabel("未加载 XML")
         self.xml_name_label.setFixedWidth(170)
         self.xml_name_label.setStyleSheet("color: #555;")
-        top.addWidget(self.xml_name_label)
+        top2.addWidget(self.xml_name_label)
 
         self.xml_btn = QPushButton("加载 XML...")
-        top.addWidget(self.xml_btn)
+        top2.addWidget(self.xml_btn)
 
         self.auto_cb = QCheckBox("自动应答")
         self.auto_cb.setChecked(True)
-        top.addWidget(self.auto_cb)
+        top2.addWidget(self.auto_cb)
 
         # 暂停/重置移到菜单，顶部保持紧凑
         self.pause_cb = QCheckBox("暂停应答")
@@ -198,7 +229,7 @@ class MainWindow(QMainWindow):
             "所有组重置为协议默认值/零值；定值等待下一次 0x1B 读取"
         )
         self.reset_btn.setVisible(False)
-        top.addStretch(1)
+        top2.addStretch(1)
 
         # 左侧：按数据类型查看
         self.category_list = QListWidget()
@@ -207,7 +238,8 @@ class MainWindow(QMainWindow):
         left = QWidget()
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.addWidget(QLabel("数据类型"))
+        self.category_label = QLabel("数据类型")
+        left_layout.addWidget(self.category_label)
         left_layout.addWidget(self.category_list)
         self.xml_summary = QLabel("未加载 XML")
         self.xml_summary.setWordWrap(True)
@@ -271,6 +303,7 @@ class MainWindow(QMainWindow):
         self.table.horizontalHeader().setStretchLastSection(True)
 
         detail = QWidget()
+        self.eb90_detail = detail
         detail_layout = QVBoxLayout(detail)
         detail_layout.setContentsMargins(0, 0, 0, 0)
         detail_layout.addWidget(self.group_title)
@@ -371,8 +404,13 @@ class MainWindow(QMainWindow):
 
         left_layout.insertWidget(left_layout.count() - 1, battery_group)
 
+        self.modbus_panel = ModbusPanel()
+        self.detail_stack = QStackedWidget()
+        self.detail_stack.addWidget(self.eb90_detail)
+        self.detail_stack.addWidget(self.modbus_panel)
+
         right = QSplitter(Qt.Orientation.Vertical)
-        right.addWidget(detail)
+        right.addWidget(self.detail_stack)
         right.addWidget(self.bottom_tabs)
         right.setSizes([520, 200])
 
@@ -389,6 +427,7 @@ class MainWindow(QMainWindow):
         root = QWidget()
         root_layout = QVBoxLayout(root)
         root_layout.addLayout(top)
+        root_layout.addLayout(top2)
         root_layout.addWidget(splitter, 1)
         self.setCentralWidget(root)
 
@@ -417,6 +456,23 @@ class MainWindow(QMainWindow):
         self.frame_filter_edit.textChanged.connect(self._render_frame_log)
         self.export_frame_btn.clicked.connect(self._export_frames)
         self.export_event_btn.clicked.connect(self._export_events)
+        self.protocol_combo.currentIndexChanged.connect(
+            self._on_protocol_changed
+        )
+        self.address_spin.valueChanged.connect(
+            self._on_modbus_address_changed
+        )
+        self.modbus_panel.valueEdited.connect(self._on_modbus_value_edited)
+        self.modbus_panel.addressChanged.connect(
+            self._on_modbus_address_changed
+        )
+        self.modbus_panel.wordModeChanged.connect(
+            lambda enabled: self._log(
+                "INFO",
+                "Modbus 状态字序: "
+                + ("16 位字" if enabled else "标准线圈位"),
+            )
+        )
 
         self._build_menu()
 
@@ -480,6 +536,158 @@ class MainWindow(QMainWindow):
         self.settings.setValue("auto_reconnect", self.reconnect_cb.isChecked())
         self.settings.sync()
 
+    # ---------------------------------------------------------- protocol mode
+
+    def _on_protocol_changed(self) -> None:
+        mode = str(self.protocol_combo.currentData() or "eb90")
+        if mode == self.protocol_mode:
+            return
+        if self.port.isOpen():
+            QMessageBox.warning(
+                self, "提示", "切换协议前请先关闭串口"
+            )
+            self.protocol_combo.blockSignals(True)
+            index = self.protocol_combo.findData(self.protocol_mode)
+            self.protocol_combo.setCurrentIndex(index if index >= 0 else 0)
+            self.protocol_combo.blockSignals(False)
+            return
+
+        self.protocol_mode = mode
+        is_modbus = mode == "modbus"
+        self._rx_buffer.clear()
+        self._last_tx = b""
+        self._last_tx_ms = 0
+        self.device.clear()
+        self.modbus_model.clear()
+        self.modbus_panel.set_model(None)
+        self._formats = {}
+        self._xml_stem = ""
+        self._protocol_defaults = defaults_for_xml("")
+        self._set_xml_name("未加载 XML")
+        self.xml_summary.setText("未加载 XML")
+        self.xml_warnings.setText("")
+        self._clear_detail()
+        self._refresh_categories()
+        self._refresh_yx_simulation()
+
+        self.category_label.setVisible(not is_modbus)
+        self.category_list.setVisible(not is_modbus)
+        self.battery_config_btn.setVisible(not is_modbus)
+        self.address_label.setVisible(is_modbus)
+        self.address_spin.setVisible(is_modbus)
+        self.address_spin.blockSignals(True)
+        self.address_spin.setValue(self.modbus_model.address)
+        self.address_spin.blockSignals(False)
+        self.detail_stack.setCurrentWidget(
+            self.modbus_panel if is_modbus else self.eb90_detail
+        )
+        self.setWindowTitle(
+            "充电机模拟器 - Modbus RTU"
+            if is_modbus
+            else "充电机模拟器 - EB90 通用规约"
+        )
+        self._update_status()
+        if is_modbus:
+            self._log("INFO", "协议切换为 Modbus RTU，请加载上海版 XML")
+        else:
+            self.battery_model.config = load_battery_config(
+                self.battery_config_path
+            )
+            self.battery_model.reset()
+            self._update_battery_labels()
+            self._log("INFO", "协议切换为 EB90，请加载 EB90 XML")
+
+    def _on_modbus_address_changed(self, value: int) -> None:
+        if self.protocol_mode != "modbus":
+            return
+        self.modbus_model.address = value
+        reg = self.modbus_model.find_holding(0x5001)
+        if reg is not None:
+            reg.value = value
+            reg.manual = False
+        self.address_spin.blockSignals(True)
+        self.address_spin.setValue(value)
+        self.address_spin.blockSignals(False)
+        self._update_status()
+        self.modbus_panel.refresh_values()
+        self._log("INFO", f"Modbus 从站地址: 0x{value:02X}")
+
+    def _on_modbus_value_edited(self, reg) -> None:
+        if reg.area == "holding" and reg.address == 0x5001:
+            self._on_modbus_address_changed(reg.value)
+            return
+        if reg.area == "holding" and reg.address in (0x5002, 0x5003, 0x5004):
+            self._apply_modbus_config_write(reg.address, reg.value)
+        self._log(
+            "INFO",
+            f"Modbus 手动值: 0x{reg.address:04X} {reg.name} = {reg.value}",
+        )
+
+    def _apply_modbus_config_write(self, address: int, value: int) -> None:
+        config = self.battery_model.config
+        reg = self.modbus_model.find_holding(address)
+        engineering = value * (reg.factor if reg is not None else 1.0)
+        if address == 0x5002:
+            config.capacity_ah = max(0.1, engineering)
+        elif address == 0x5003:
+            config.cutoff = engineering
+        elif address == 0x5004:
+            config.capacity_fault_soc = max(0.0, min(100.0, engineering))
+        else:
+            return
+        self._update_battery_labels()
+        self._log(
+            "INFO",
+            f"Modbus 配置: 0x{address:04X} {reg.name if reg else ''} = "
+            f"{engineering:g}",
+        )
+
+    def _apply_modbus_command(self, address: int, value: bool) -> None:
+        if not value:
+            return
+        names = {
+            0x6001: "活化启动",
+            0x6002: "活化停止",
+            0x6003: "放电停止",
+            0x6004: "清除活化数据",
+            0x6005: "一键清除数据",
+            0x6006: "启动内阻测试",
+            0x6007: "启动电池组切换",
+        }
+        name = names.get(address, f"命令 0x{address:04X}")
+        if address == 0x6001:
+            self.battery_model.start_activation()
+        elif address in (0x6002, 0x6003):
+            self.battery_model.stop_activation()
+        elif address == 0x6005:
+            self.battery_model.reset()
+        self._update_battery_labels()
+        self._log("MODEL", f"Modbus 遥控: {name}")
+
+    def _apply_modbus_battery_profile(self) -> None:
+        config = self.battery_model.config
+        config.initial_soc = 100.0
+        config.float_voltage = 27.0
+        config.charge_voltage = 28.5
+        config.empty_voltage = 21.0
+        config.undervoltage = 22.5
+        config.cutoff = 23.0
+        config.capacity_fault_soc = 0.0
+        config.temperature = 25.0
+        capacity = self.modbus_model.find_holding(0x5002)
+        cutoff = self.modbus_model.find_holding(0x5003)
+        alarm = self.modbus_model.find_holding(0x5004)
+        if capacity is not None:
+            config.capacity_ah = max(0.1, capacity.engineering)
+        if cutoff is not None:
+            config.cutoff = cutoff.engineering
+        if alarm is not None:
+            config.capacity_fault_soc = max(
+                0.0, min(100.0, alarm.engineering)
+            )
+        self.battery_model.reset()
+        self._update_battery_labels()
+
     # --------------------------------------------------------------- serial
 
     def _refresh_ports(self) -> None:
@@ -506,7 +714,11 @@ class MainWindow(QMainWindow):
         self._open_port(silent=False)
 
     def _open_port(self, silent: bool = False) -> bool:
-        if not self.device.groups:
+        if self.protocol_mode == "modbus":
+            loaded = bool(self.modbus_model.holding or self.modbus_model.coils)
+        else:
+            loaded = bool(self.device.groups)
+        if not loaded:
             if not silent:
                 self._log("WARN", "未加载 XML，无法打开串口")
                 QMessageBox.warning(
@@ -597,6 +809,8 @@ class MainWindow(QMainWindow):
         self.port_combo.setEnabled(not opened)
         self.baud_combo.setEnabled(not opened)
         self.refresh_ports_btn.setEnabled(not opened)
+        self.protocol_combo.setEnabled(not opened)
+        self.address_spin.setEnabled(not opened)
         self._update_status()
 
     def _on_serial_error(self, error) -> None:
@@ -621,8 +835,64 @@ class MainWindow(QMainWindow):
         if not data:
             return
         self._rx_buffer.extend(data)
-        for frame in FrameCodec.extract(self._rx_buffer):
-            self._handle_frame(frame)
+        if self.protocol_mode == "modbus":
+            # 有些 USB-RS485 适配器会把刚发出的帧回显回来；
+            # Modbus 应答长度不固定，必须在分帧前按完整 TX 帧剔除。
+            if (
+                self._last_tx
+                and QDateTime.currentMSecsSinceEpoch() - self._last_tx_ms < 500
+                and self._rx_buffer.startswith(self._last_tx)
+            ):
+                del self._rx_buffer[: len(self._last_tx)]
+            for frame in ModbusCodec.extract(self._rx_buffer):
+                self._handle_modbus_frame(frame)
+        else:
+            for frame in FrameCodec.extract(self._rx_buffer):
+                self._handle_frame(frame)
+
+    def _handle_modbus_frame(self, frame: ModbusFrame) -> None:
+        if not frame.valid:
+            self._log("ERR", f"{frame.error} | {frame.hex()}")
+            return
+
+        self._rx_count += 1
+        self._update_counts()
+        self._log_frame("RX", frame.hex())
+
+        now = QDateTime.currentMSecsSinceEpoch()
+        if frame.raw == self._last_tx and (now - self._last_tx_ms) < 300:
+            return
+
+        if not self.auto_cb.isChecked() or self.pause_cb.isChecked():
+            self._log("SKIP", "未应答（自动应答关闭或暂停）")
+            return
+
+        if frame.func in (0x01, 0x03):
+            apply_modbus_snapshot(
+                self.modbus_model, self.battery_model.snapshot()
+            )
+            self.modbus_panel.refresh_values()
+
+        response = self.modbus_engine.handle(frame)
+        if response is None:
+            self._log("SKIP", self.modbus_engine.last_note or "未应答")
+        else:
+            if self.modbus_engine.last_note:
+                self._log("INFO", self.modbus_engine.last_note)
+            self._send_response(response)
+
+        if self.modbus_engine.last_config_write is not None:
+            address, value = self.modbus_engine.last_config_write
+            self._apply_modbus_config_write(address, value)
+        if self.modbus_engine.last_command is not None:
+            address, value = self.modbus_engine.last_command
+            self._apply_modbus_command(address, value)
+
+        self.address_spin.blockSignals(True)
+        self.address_spin.setValue(self.modbus_model.address)
+        self.address_spin.blockSignals(False)
+        self._update_status()
+        self.modbus_panel.refresh_values()
 
     # --------------------------------------------------------------- frames
 
@@ -750,7 +1020,8 @@ class MainWindow(QMainWindow):
         if not self.port.isOpen():
             self._log("ERR", "串口未打开，取消发送")
             return
-        if len(data) < 6:
+        min_length = 5 if self.protocol_mode == "modbus" else 6
+        if len(data) < min_length:
             self._log("ERR", "响应长度异常，取消发送")
             return
 
@@ -762,8 +1033,11 @@ class MainWindow(QMainWindow):
 
         self._tx_count += 1
         self._update_counts()
-        tx_frame = Frame(data, data[3], data[4], data[5], data[6:-1])
-        self._log_frame("TX", tx_frame.hex(), frame=tx_frame)
+        if self.protocol_mode == "modbus":
+            self._log_frame("TX", data.hex(" ").upper())
+        else:
+            tx_frame = Frame(data, data[3], data[4], data[5], data[6:-1])
+            self._log_frame("TX", tx_frame.hex(), frame=tx_frame)
         self._last_tx = data
         self._last_tx_ms = QDateTime.currentMSecsSinceEpoch()
 
@@ -1189,6 +1463,9 @@ class MainWindow(QMainWindow):
         self.xml_name_label.setToolTip(path or name)
 
     def _load_xml_path(self, path: str) -> None:
+        if self.protocol_mode == "modbus":
+            self._load_modbus_xml_path(path)
+            return
         try:
             self.device.load_xml(path)
             self._defer_fix_values()
@@ -1252,7 +1529,53 @@ class MainWindow(QMainWindow):
         else:
             self.xml_warnings.setText("")
 
+    def _load_modbus_xml_path(self, path: str) -> None:
+        try:
+            self.modbus_model.load_xml(path)
+            if not self.modbus_model.holding and not self.modbus_model.coils:
+                raise ValueError("XML 没有可用的 Modbus 寄存器/线圈")
+        except Exception as exc:  # noqa: BLE001
+            self.modbus_model.clear()
+            self.modbus_panel.set_model(None)
+            self._xml_stem = ""
+            self._set_xml_name("未加载 XML")
+            self.xml_summary.setText("XML 加载失败")
+            self.xml_summary.setToolTip(path)
+            self.xml_warnings.setText("⚠ XML 加载失败")
+            self._log("ERR", f"Modbus XML 加载失败: {exc}")
+            QMessageBox.critical(
+                self, "XML 加载失败", f"{path}\n\n{exc}"
+            )
+            return
+
+        self._xml_stem = Path(path).stem
+        self._apply_modbus_battery_profile()
+        self.modbus_panel.set_model(self.modbus_model)
+        self.address_spin.blockSignals(True)
+        self.address_spin.setValue(self.modbus_model.address)
+        self.address_spin.blockSignals(False)
+
+        counts = self.modbus_model.counts()
+        summary = (
+            f"状态 {counts.get('状态', 0)} / 运行 {counts.get('运行', 0)} / "
+            f"历史 {counts.get('历史', 0)} / 配置 {counts.get('配置', 0)} / "
+            f"命令 {counts.get('命令', 0)}"
+        )
+        self._set_xml_name(Path(path).stem, path)
+        self.xml_summary.setText(summary)
+        self.xml_summary.setToolTip(path)
+        self.xml_warnings.setText("")
+        self._update_status()
+        self._log(
+            "INFO",
+            f"已加载 Modbus XML: {path} | {summary} | "
+            f"从站地址 0x{self.modbus_model.address:02X}",
+        )
+
     def _save_preset(self) -> None:
+        if self.protocol_mode == "modbus":
+            QMessageBox.information(self, "预设", "Modbus 模式暂不支持预设")
+            return
         if not self.device.groups:
             QMessageBox.information(self, "保存预设", "请先加载 XML")
             return
@@ -1272,6 +1595,9 @@ class MainWindow(QMainWindow):
         self._log("INFO", f"预设已保存: {path}")
 
     def _load_preset(self) -> None:
+        if self.protocol_mode == "modbus":
+            QMessageBox.information(self, "预设", "Modbus 模式暂不支持预设")
+            return
         if not self.device.groups:
             QMessageBox.information(self, "加载预设", "请先加载 XML")
             return
@@ -1709,6 +2035,9 @@ class MainWindow(QMainWindow):
         return True
 
     def _edit_point_format(self) -> None:
+        if self.protocol_mode == "modbus":
+            QMessageBox.information(self, "点格式", "Modbus 模式不使用点格式")
+            return
         row = self.table.currentRow()
         if row < 0 or row >= len(self._row_specs):
             QMessageBox.information(self, "点格式", "请先在点表里选择一个点")
@@ -1987,6 +2316,18 @@ class MainWindow(QMainWindow):
         return True
 
     def _reset_data(self) -> None:
+        if self.protocol_mode == "modbus":
+            if not (self.modbus_model.holding or self.modbus_model.coils):
+                return
+            self.modbus_model.reset_defaults()
+            self._apply_modbus_battery_profile()
+            self.address_spin.blockSignals(True)
+            self.address_spin.setValue(self.modbus_model.address)
+            self.address_spin.blockSignals(False)
+            self.modbus_panel.refresh_values()
+            self._update_status()
+            self._log("INFO", "Modbus 寄存器已恢复默认值")
+            return
         if not self.device.groups:
             return
         self.device.reset_defaults()
@@ -2003,9 +2344,15 @@ class MainWindow(QMainWindow):
         state = "已打开" if self.port.isOpen() else "未打开"
         auto = "开" if self.auto_cb.isChecked() else "关"
         paused = " | 暂停" if self.pause_cb.isChecked() else ""
-        self.status_label.setText(
-            f"串口{state} | 自动应答 {auto}{paused}"
-        )
+        if self.protocol_mode == "modbus":
+            self.status_label.setText(
+                f"串口{state} | Modbus RTU 地址 0x"
+                f"{self.modbus_model.address:02X} | 自动应答 {auto}{paused}"
+            )
+        else:
+            self.status_label.setText(
+                f"串口{state} | EB90 地址 1 | 自动应答 {auto}{paused}"
+            )
 
     def _update_counts(self) -> None:
         self.count_label.setText(f"RX {self._rx_count} / TX {self._tx_count}")
