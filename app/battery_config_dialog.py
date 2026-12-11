@@ -119,10 +119,6 @@ class BatteryConfigDialog(QDialog):
                     Qt.ItemFlag.ItemIsEnabled
                     | Qt.ItemFlag.ItemIsSelectable
                 )
-                if point.kind == "FIX" and not point.can_read:
-                    name_item.setToolTip(
-                        "只写点：没有 0x1B 读回，实际值由 DTU 0x1A 写入"
-                    )
                 self.table.setItem(row, 0, name_item)
 
                 value_item = QTableWidgetItem("")

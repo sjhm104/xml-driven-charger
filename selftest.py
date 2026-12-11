@@ -500,13 +500,17 @@ def main() -> int:
         access_device.load_xml(access_path)
         g1 = access_device.find(0x1B, 0x01)
         g2 = access_device.find(0x1B, 0x02)
-        assert g1 is not None and g2 is not None
+        assert g1 is not None
+        check(g2 is None, "只写定值点不进入点表")
+        check(
+            access_device.skipped_write_only == ["只写参数 (0x1B/02)"],
+            "只写定值点被记录并忽略",
+        )
         check(
             [p.access for p in g1.points] == ["RW", "RW", "RW", "R"],
             "DataReference R/RW 解析",
         )
         check(g1.read_length() == 8 and g1.write_length() == 6, "读写组长度")
-        check(g2.read_length() == 0 and g2.write_length() == 2, "只写组长度")
         apply_group_defaults(g1, defaults_for_xml(access_path.stem))
         check(
             g1.data.hex() == "0018125c00000064",
@@ -521,22 +525,6 @@ def main() -> int:
             response_1 is not None
             and len(response_1[6:-1]) == 8,
             "0x1B01 返回可读 8 字节",
-        )
-        read_2 = FrameCodec.build(1, 0x1B, 0x02)
-        check(
-            access_engine.handle(
-                FrameCodec.extract(bytearray(read_2))[0]
-            )
-            is None,
-            "只写组不响应 0x1B",
-        )
-        write_2 = FrameCodec.build(1, 0x1A, 0x02, parse_hex("12 34"))
-        check(
-            access_engine.handle(
-                FrameCodec.extract(bytearray(write_2))[0]
-            )
-            == write_2,
-            "只写组 0x1A 正常回显",
         )
 
     print("== Modbus RTU 上海版 ==")

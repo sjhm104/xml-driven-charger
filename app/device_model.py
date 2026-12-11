@@ -140,10 +140,12 @@ class DeviceModel:
     def __init__(self) -> None:
         self.groups: dict[tuple[int, int], Group] = {}
         self.xml_path: Path | None = None
+        self.skipped_write_only: list[str] = []
 
     def clear(self) -> None:
         self.groups.clear()
         self.xml_path = None
+        self.skipped_write_only = []
 
     @staticmethod
     def _decode(raw: bytes) -> str:
@@ -176,6 +178,7 @@ class DeviceModel:
         path = Path(path)
         text = self._decode(path.read_bytes())
         root = ET.fromstring(text)
+        self.skipped_write_only = []
 
         groups: dict[tuple[int, int], Group] = {}
         sections = (
@@ -213,6 +216,11 @@ class DeviceModel:
                     if kind == "FIX"
                     else "RW"
                 )
+                if kind == "FIX" and access == "W":
+                    self.skipped_write_only.append(
+                        f"{name or '(未命名)'} (0x{group_no:02X}/{entry_no:02X})"
+                    )
+                    continue
 
                 point = Point(
                     kind=kind,

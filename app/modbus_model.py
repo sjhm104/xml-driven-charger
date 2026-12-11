@@ -225,6 +225,9 @@ class ModbusModel:
                     address, self._float_attr(el, "Transcoe", 1.0)
                 )
                 access = parse_access(el.get("DataReference") or "")
+                if access == "W":
+                    self.holding.pop(address, None)
+                    continue
                 existing = self.holding.get(address)
                 if existing is not None:
                     existing.name = name or existing.name

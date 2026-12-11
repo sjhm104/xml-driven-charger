@@ -1609,6 +1609,12 @@ class MainWindow(QMainWindow):
                 warnings.append("没有遥测/遥信点（MeasureDefine/SignalDefine 为空）")
             if counts["YK"] == 0:
                 warnings.append("没有遥控点（ControlDefine 为空）")
+        for name in self.device.skipped_write_only:
+            self._log("WARN", f"已忽略只写定值点: {name}")
+        if self.device.skipped_write_only:
+            warnings.append(
+                f"已忽略 {len(self.device.skipped_write_only)} 个只写定值点"
+            )
         for warning in warnings:
             self._log("WARN", warning)
 
