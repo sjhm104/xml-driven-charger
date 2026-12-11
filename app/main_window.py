@@ -28,7 +28,6 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QSplitter,
-    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -68,7 +67,7 @@ from app.protocol_defaults import (
 from app.modbus_codec import ModbusCodec, ModbusFrame
 from app.modbus_engine import ModbusEngine
 from app.modbus_model import ModbusModel, apply_modbus_snapshot
-from app.modbus_panel import ModbusPanel
+from app.modbus_config_dialog import ModbusConfigDialog
 from app.xml_validator import validate_device
 
 CATEGORY_ORDER = ["YC", "YX", "YK", "FIX"]
@@ -129,6 +128,7 @@ class MainWindow(QMainWindow):
         self.yx_checkboxes: dict[str, QCheckBox] = {}
         self._yx_points: dict[str, tuple[Group, Point]] = {}
         self._yx_overrides: dict[str, bool] = {}
+        self._modbus_yx_points: dict[str, object] = {}
         self._rx_count = 0
         self._tx_count = 0
 
@@ -280,6 +280,21 @@ class MainWindow(QMainWindow):
         info_row = QHBoxLayout()
         info_row.addWidget(self.group_info)
         info_row.addStretch(1)
+        self.modbus_format_label = QLabel("状态格式:")
+        self.modbus_format_label.setVisible(False)
+        info_row.addWidget(self.modbus_format_label)
+        self.modbus_word_combo = QComboBox()
+        self.modbus_word_combo.addItem(
+            "16位字（每16位合成一个字，高字节在前）", True
+        )
+        self.modbus_word_combo.addItem(
+            "标准线圈位（按位打包，低位在前）", False
+        )
+        self.modbus_word_combo.setVisible(False)
+        self.modbus_word_combo.setToolTip(
+            "字：每 16 个状态位组成一个字；位：标准 Modbus 线圈位打包"
+        )
+        info_row.addWidget(self.modbus_word_combo)
         self.format_btn = QPushButton("点格式...")
         info_row.addWidget(self.format_btn)
         info_row.addWidget(QLabel("搜索:"))
@@ -404,13 +419,8 @@ class MainWindow(QMainWindow):
 
         left_layout.insertWidget(left_layout.count() - 1, battery_group)
 
-        self.modbus_panel = ModbusPanel()
-        self.detail_stack = QStackedWidget()
-        self.detail_stack.addWidget(self.eb90_detail)
-        self.detail_stack.addWidget(self.modbus_panel)
-
         right = QSplitter(Qt.Orientation.Vertical)
-        right.addWidget(self.detail_stack)
+        right.addWidget(self.eb90_detail)
         right.addWidget(self.bottom_tabs)
         right.setSizes([520, 200])
 
@@ -462,16 +472,8 @@ class MainWindow(QMainWindow):
         self.address_spin.valueChanged.connect(
             self._on_modbus_address_changed
         )
-        self.modbus_panel.valueEdited.connect(self._on_modbus_value_edited)
-        self.modbus_panel.addressChanged.connect(
-            self._on_modbus_address_changed
-        )
-        self.modbus_panel.wordModeChanged.connect(
-            lambda enabled: self._log(
-                "INFO",
-                "Modbus 状态字序: "
-                + ("16 位字" if enabled else "标准线圈位"),
-            )
+        self.modbus_word_combo.currentIndexChanged.connect(
+            self._on_modbus_word_mode_changed
         )
 
         self._build_menu()
@@ -559,7 +561,6 @@ class MainWindow(QMainWindow):
         self._last_tx_ms = 0
         self.device.clear()
         self.modbus_model.clear()
-        self.modbus_panel.set_model(None)
         self._formats = {}
         self._xml_stem = ""
         self._protocol_defaults = defaults_for_xml("")
@@ -570,17 +571,25 @@ class MainWindow(QMainWindow):
         self._refresh_categories()
         self._refresh_yx_simulation()
 
-        self.category_label.setVisible(not is_modbus)
-        self.category_list.setVisible(not is_modbus)
-        self.battery_config_btn.setVisible(not is_modbus)
+        self.category_label.setVisible(True)
+        self.category_list.setVisible(True)
+        self.battery_config_btn.setVisible(True)
+        self.format_btn.setVisible(not is_modbus)
+        self.modbus_format_label.setVisible(is_modbus)
+        self.modbus_word_combo.setVisible(is_modbus)
+        self.modbus_word_combo.blockSignals(True)
+        index = self.modbus_word_combo.findData(self.modbus_model.coil_word_mode)
+        self.modbus_word_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.modbus_word_combo.blockSignals(False)
+        self.search_edit.setPlaceholderText(
+            "名称 / 地址 / HEX" if is_modbus else "名称 / 偏移 / HEX"
+        )
         self.address_label.setVisible(is_modbus)
         self.address_spin.setVisible(is_modbus)
         self.address_spin.blockSignals(True)
         self.address_spin.setValue(self.modbus_model.address)
         self.address_spin.blockSignals(False)
-        self.detail_stack.setCurrentWidget(
-            self.modbus_panel if is_modbus else self.eb90_detail
-        )
+        self._populate_category(self.category)
         self.setWindowTitle(
             "充电机模拟器 - Modbus RTU"
             if is_modbus
@@ -597,6 +606,21 @@ class MainWindow(QMainWindow):
             self._update_battery_labels()
             self._log("INFO", "协议切换为 EB90，请加载 EB90 XML")
 
+    def _on_modbus_word_mode_changed(self, *_args) -> None:
+        if self.protocol_mode != "modbus":
+            return
+        enabled = bool(self.modbus_word_combo.currentData())
+        self.modbus_model.coil_word_mode = enabled
+        self._log(
+            "INFO",
+            "FC01 状态返回格式: "
+            + (
+                "16位字（每16位合成一个字，高字节在前）"
+                if enabled
+                else "标准线圈位（按位打包，低位在前）"
+            ),
+        )
+
     def _on_modbus_address_changed(self, value: int) -> None:
         if self.protocol_mode != "modbus":
             return
@@ -609,19 +633,8 @@ class MainWindow(QMainWindow):
         self.address_spin.setValue(value)
         self.address_spin.blockSignals(False)
         self._update_status()
-        self.modbus_panel.refresh_values()
+        self._refresh_modbus_table_values()
         self._log("INFO", f"Modbus 从站地址: 0x{value:02X}")
-
-    def _on_modbus_value_edited(self, reg) -> None:
-        if reg.area == "holding" and reg.address == 0x5001:
-            self._on_modbus_address_changed(reg.value)
-            return
-        if reg.area == "holding" and reg.address in (0x5002, 0x5003, 0x5004):
-            self._apply_modbus_config_write(reg.address, reg.value)
-        self._log(
-            "INFO",
-            f"Modbus 手动值: 0x{reg.address:04X} {reg.name} = {reg.value}",
-        )
 
     def _apply_modbus_config_write(self, address: int, value: int) -> None:
         config = self.battery_model.config
@@ -871,7 +884,7 @@ class MainWindow(QMainWindow):
             apply_modbus_snapshot(
                 self.modbus_model, self.battery_model.snapshot()
             )
-            self.modbus_panel.refresh_values()
+            self._refresh_modbus_table_values()
 
         response = self.modbus_engine.handle(frame)
         if response is None:
@@ -892,7 +905,7 @@ class MainWindow(QMainWindow):
         self.address_spin.setValue(self.modbus_model.address)
         self.address_spin.blockSignals(False)
         self._update_status()
-        self.modbus_panel.refresh_values()
+        self._refresh_modbus_table_values()
 
     # --------------------------------------------------------------- frames
 
@@ -1094,6 +1107,9 @@ class MainWindow(QMainWindow):
     # -------------------------------------------------------------- battery
 
     def _edit_battery_config(self) -> None:
+        if self.protocol_mode == "modbus":
+            self._edit_modbus_config()
+            return
         old_values = dict(self.battery_model.config.point_values)
         dialog = BatteryConfigDialog(
             self,
@@ -1134,6 +1150,27 @@ class MainWindow(QMainWindow):
         self._log(
             "MODEL",
             "电池参数已更新；定值将在下次 0x1B 读取时应用配置值",
+        )
+
+    def _edit_modbus_config(self) -> None:
+        if not (self.modbus_model.holding or self.modbus_model.coils):
+            QMessageBox.information(
+                self, "Modbus 参数", "请先加载 Modbus XML"
+            )
+            return
+        dialog = ModbusConfigDialog(self, self.modbus_model)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        for reg in dialog.changed:
+            if reg.address == 0x5001:
+                self._on_modbus_address_changed(reg.value)
+            elif reg.address in (0x5002, 0x5003, 0x5004):
+                self._apply_modbus_config_write(reg.address, reg.value)
+        self._refresh_modbus_table_values()
+        self._update_status()
+        self._log(
+            "INFO",
+            f"Modbus 参数已更新：{len(dialog.changed)} 项手动值",
         )
 
     def _reset_configured_fix_groups(self, keys: set[str]) -> None:
@@ -1283,6 +1320,24 @@ class MainWindow(QMainWindow):
     def _on_yx_override(
         self, key: str, label: str, checked: bool
     ) -> None:
+        if self.protocol_mode == "modbus" and key.startswith("mb:"):
+            reg = self._modbus_yx_points.get(key)
+            if reg is None:
+                return
+            if checked:
+                reg.value = 1
+                reg.manual = True
+            else:
+                reg.value = 0
+                reg.manual = False
+            if self.category == "YX":
+                self._refresh_current_values()
+            self._log(
+                "SIM",
+                f"遥信模拟: {label} = {'合' if checked else '分'}",
+            )
+            return
+
         entry = self._yx_points.get(key)
         if checked:
             self._yx_overrides[key] = True
@@ -1300,6 +1355,9 @@ class MainWindow(QMainWindow):
 
     def _clear_yx_overrides(self) -> None:
         self._yx_overrides.clear()
+        for key, reg in self._modbus_yx_points.items():
+            reg.manual = False
+        self._modbus_yx_points.clear()
         for checkbox in self.yx_checkboxes.values():
             checkbox.blockSignals(True)
             checkbox.setChecked(False)
@@ -1351,7 +1409,45 @@ class MainWindow(QMainWindow):
             f"状态: {self.battery_model.state_text()}"
         )
 
+    def _refresh_modbus_table_values(self) -> None:
+        if self.protocol_mode != "modbus" or not self._row_specs:
+            return
+        if self.table.state() == QAbstractItemView.State.EditingState:
+            return
+        self._updating = True
+        self.table.blockSignals(True)
+        try:
+            for row, spec in enumerate(self._row_specs):
+                if row >= self.table.rowCount():
+                    break
+                kind, reg = spec[0], spec[1]
+                if kind == "mb_hold":
+                    raw_hex = reg.value.to_bytes(2, "big").hex(" ").upper()
+                    self.table.item(row, 4).setText(raw_hex)
+                    self.table.item(row, 5).setText(str(reg.value))
+                    self.table.item(row, 6).setText(f"{reg.factor:g}")
+                    self.table.item(row, 7).setText(
+                        f"{reg.engineering:g}"
+                    )
+                elif kind == "mb_yx":
+                    item = self.table.item(row, 2)
+                    if item is not None:
+                        self._style_yx_item(item, bool(reg.value))
+                elif kind == "mb_yk":
+                    result_item = self.table.item(row, 3)
+                    if result_item is not None:
+                        self._style_modbus_yk_result(result_item, reg)
+                    time_item = self.table.item(row, 4)
+                    if time_item is not None:
+                        time_item.setText(reg.last_time or "-")
+        finally:
+            self.table.blockSignals(False)
+            self._updating = False
+
     def _refresh_current_values(self) -> None:
+        if self.protocol_mode == "modbus":
+            self._refresh_modbus_table_values()
+            return
         if not self._row_specs:
             return
         if self.table.state() == QAbstractItemView.State.EditingState:
@@ -1536,7 +1632,9 @@ class MainWindow(QMainWindow):
                 raise ValueError("XML 没有可用的 Modbus 寄存器/线圈")
         except Exception as exc:  # noqa: BLE001
             self.modbus_model.clear()
-            self.modbus_panel.set_model(None)
+            self._clear_detail()
+            self._refresh_categories()
+            self._refresh_yx_simulation()
             self._xml_stem = ""
             self._set_xml_name("未加载 XML")
             self.xml_summary.setText("XML 加载失败")
@@ -1550,16 +1648,23 @@ class MainWindow(QMainWindow):
 
         self._xml_stem = Path(path).stem
         self._apply_modbus_battery_profile()
-        self.modbus_panel.set_model(self.modbus_model)
         self.address_spin.blockSignals(True)
         self.address_spin.setValue(self.modbus_model.address)
         self.address_spin.blockSignals(False)
+        self.modbus_word_combo.blockSignals(True)
+        index = self.modbus_word_combo.findData(
+            self.modbus_model.coil_word_mode
+        )
+        self.modbus_word_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.modbus_word_combo.blockSignals(False)
+        self._refresh_categories()
+        self._refresh_yx_simulation()
+        self._populate_category(self.category)
 
         counts = self.modbus_model.counts()
         summary = (
-            f"状态 {counts.get('状态', 0)} / 运行 {counts.get('运行', 0)} / "
-            f"历史 {counts.get('历史', 0)} / 配置 {counts.get('配置', 0)} / "
-            f"命令 {counts.get('命令', 0)}"
+            f"遥测 {counts.get('遥测', 0)} / 遥信 {counts.get('遥信', 0)} / "
+            f"遥控 {counts.get('遥控', 0)} / 定值 {counts.get('定值', 0)}"
         )
         self._set_xml_name(Path(path).stem, path)
         self.xml_summary.setText(summary)
@@ -1643,6 +1748,30 @@ class MainWindow(QMainWindow):
         self.yx_checkboxes.clear()
         self._yx_points.clear()
         self._yx_overrides.clear()
+        self._modbus_yx_points.clear()
+
+        if self.protocol_mode == "modbus":
+            count = 0
+            for reg in self.modbus_model.all_registers("遥信"):
+                key = f"mb:{reg.address}"
+                label = f"[0x{reg.address:04X}] {reg.name or '(未命名)'}"
+                checkbox = QCheckBox(label)
+                checkbox.setToolTip(
+                    f"{label} | Modbus 线圈 0x{reg.address:04X}"
+                )
+                checkbox.toggled.connect(
+                    lambda checked, k=key, text=label: self._on_yx_override(
+                        k, text, checked
+                    )
+                )
+                self.yx_checks_layout.addWidget(checkbox)
+                self.yx_checkboxes[key] = checkbox
+                self._modbus_yx_points[key] = reg
+                count += 1
+            if count:
+                self.yx_checks_layout.addStretch(1)
+            self.yx_sim_group.setVisible(bool(count))
+            return
 
         count = 0
         for group in self.device.sorted_groups():
@@ -1670,7 +1799,16 @@ class MainWindow(QMainWindow):
         self.yx_sim_group.setVisible(bool(count))
 
     def _refresh_categories(self) -> None:
-        counts = self.device.point_counts()
+        if self.protocol_mode == "modbus":
+            raw = self.modbus_model.counts()
+            counts = {
+                "YC": raw.get("遥测", 0),
+                "YX": raw.get("遥信", 0),
+                "YK": raw.get("遥控", 0),
+                "FIX": raw.get("定值", 0),
+            }
+        else:
+            counts = self.device.point_counts()
         current = self.category if self.category in CATEGORY_ORDER else "YC"
         self.category_list.blockSignals(True)
         self.category_list.clear()
@@ -1701,7 +1839,10 @@ class MainWindow(QMainWindow):
         _previous_column: int,
     ) -> None:
         if 0 <= current_row < len(self._row_specs):
-            self._current_group = self._row_specs[current_row][1]
+            spec = self._row_specs[current_row]
+            self._current_group = (
+                None if str(spec[0]).startswith("mb") else spec[1]
+            )
         else:
             self._current_group = None
 
@@ -1725,6 +1866,8 @@ class MainWindow(QMainWindow):
             widths = [65, 170, 55, 45, 75, 90]
         elif len(headers) == 6:
             widths = [65, 170, 55, 45, 90]
+        elif len(headers) == 4:
+            widths = [90, 220, 60]
         else:
             widths = []
         for index, width in enumerate(widths):
@@ -1771,7 +1914,123 @@ class MainWindow(QMainWindow):
         self.table.blockSignals(False)
         self._row_specs = []
 
+    def _populate_modbus_category(self, kind: str) -> None:
+        self._row_specs = []
+        self.table.blockSignals(True)
+        self._clear_table_widgets()
+        self.table.clear()
+        self.table.clearSpans()
+        self.table.setRowCount(0)
+
+        category = KIND_NAMES.get(kind, kind)
+        regs = self.modbus_model.all_registers(category)
+        self.group_title.setText(category)
+        self.group_info.setText(f"共 {len(regs)} 行")
+
+        if kind in ("YC", "FIX"):
+            headers = [
+                "组",
+                "名称",
+                "偏移",
+                "长度",
+                "原始值(HEX)",
+                "原始值",
+                "系数",
+                "工程值",
+                "说明",
+            ]
+            self._style_table(headers)
+            self.table.setRowCount(max(1, len(regs)))
+            if not regs:
+                self.table.setItem(0, 0, self._make_item("没有数据点"))
+                self.table.setSpan(0, 0, 1, len(headers))
+            for row, reg in enumerate(regs):
+                self._row_specs.append(("mb_hold", reg))
+                raw_hex = (
+                    reg.value.to_bytes(2, "big").hex(" ").upper()
+                )
+                self.table.setItem(
+                    row, 0, self._make_item(f"0x{reg.address:04X}")
+                )
+                self.table.setItem(
+                    row, 1, self._make_item(reg.name or "(未命名)")
+                )
+                self.table.setItem(row, 2, self._make_item("0"))
+                self.table.setItem(row, 3, self._make_item("2"))
+                self.table.setItem(
+                    row, 4, self._make_item(raw_hex, editable=True)
+                )
+                self.table.setItem(
+                    row, 5, self._make_item(str(reg.value), editable=True)
+                )
+                self.table.setItem(
+                    row, 6, self._make_item(f"{reg.factor:g}")
+                )
+                self.table.setItem(
+                    row,
+                    7,
+                    self._make_item(
+                        f"{reg.engineering:g}", editable=True
+                    ),
+                )
+                self.table.setItem(row, 8, self._make_item(""))
+        elif kind == "YX":
+            headers = ["地址", "名称", "值", "说明"]
+            self._style_table(headers)
+            self.table.setRowCount(max(1, len(regs)))
+            if not regs:
+                self.table.setItem(0, 0, self._make_item("没有遥信点"))
+                self.table.setSpan(0, 0, 1, len(headers))
+            for row, reg in enumerate(regs):
+                self._row_specs.append(("mb_yx", reg))
+                self.table.setItem(
+                    row, 0, self._make_item(f"0x{reg.address:04X}")
+                )
+                self.table.setItem(
+                    row, 1, self._make_item(reg.name or "(未命名)")
+                )
+                item = self._make_item("")
+                self._style_yx_item(item, bool(reg.value))
+                self.table.setItem(row, 2, item)
+                self.table.setItem(row, 3, self._make_item(""))
+        else:
+            headers = [
+                "地址",
+                "名称",
+                "功能码",
+                "最后结果",
+                "最后时间",
+                "说明",
+            ]
+            self._style_table(headers)
+            self.table.setRowCount(max(1, len(regs)))
+            if not regs:
+                self.table.setItem(0, 0, self._make_item("没有遥控点"))
+                self.table.setSpan(0, 0, 1, len(headers))
+            for row, reg in enumerate(regs):
+                self._row_specs.append(("mb_yk", reg))
+                self.table.setItem(
+                    row, 0, self._make_item(f"0x{reg.address:04X}")
+                )
+                self.table.setItem(
+                    row, 1, self._make_item(reg.name or "(未命名)")
+                )
+                self.table.setItem(row, 2, self._make_item("0x05"))
+                result_item = self._make_item("")
+                self._style_modbus_yk_result(result_item, reg)
+                self.table.setItem(row, 3, result_item)
+                self.table.setItem(
+                    row, 4, self._make_item(reg.last_time or "-")
+                )
+                self.table.setItem(row, 5, self._make_item(""))
+
+        self.table.blockSignals(False)
+        self._apply_point_filter()
+
     def _populate_category(self, kind: str) -> None:
+        if self.protocol_mode == "modbus":
+            self._populate_modbus_category(kind)
+            return
         self._row_specs = []
         self.table.blockSignals(True)
         self._clear_table_widgets()
@@ -1939,8 +2198,6 @@ class MainWindow(QMainWindow):
             note_parts.append(f"ID={point.ied_dot}")
         if point.kind == "FIX" and point.value_type:
             note_parts.append(f"ValueType={point.value_type}")
-        if point.kind == "FIX" and point.access != "RW":
-            note_parts.append(f"Access={point.access}")
 
         coefficient_editable = (
             point.kind == "FIX"
@@ -2082,6 +2339,21 @@ class MainWindow(QMainWindow):
         item.setFont(font)
         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
+    def _style_modbus_yk_result(self, item: QTableWidgetItem, reg) -> None:
+        result = reg.last_result
+        if result is None:
+            text, color, bold = "-", "#555555", False
+        elif result == 0x01:
+            text, color, bold = "成功", "#1e8449", True
+        else:
+            text, color, bold = f"失败(0x{result:02X})", "#c0392b", True
+        item.setText(text)
+        item.setForeground(QBrush(QColor(color)))
+        font = item.font()
+        font.setBold(bold)
+        item.setFont(font)
+        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
     def _style_yx_item(self, item: QTableWidgetItem, closed: bool) -> None:
         item.setText("合" if closed else "分")
         item.setForeground(
@@ -2120,8 +2392,62 @@ class MainWindow(QMainWindow):
             self.table.blockSignals(False)
             self._updating = False
 
+    def _on_modbus_item_changed(self, item: QTableWidgetItem) -> None:
+        row, column = item.row(), item.column()
+        if not (0 <= row < len(self._row_specs)):
+            return
+        spec = self._row_specs[row]
+        if spec[0] != "mb_hold":
+            return
+        reg = spec[1]
+        if column not in (4, 5, 7):
+            return
+
+        try:
+            if column == 4:
+                data = parse_hex(item.text())
+                if len(data) != 2:
+                    raise ValueError("HEX 长度应为 2 字节")
+                reg.value = int.from_bytes(data, "big")
+            elif column == 5:
+                value = int(item.text(), 0)
+                if not 0 <= value <= 0xFFFF:
+                    raise ValueError("原始值超出 0..65535")
+                reg.value = value
+            else:
+                reg.set_engineering(float(item.text()))
+                if not 0 <= reg.value <= 0xFFFF:
+                    raise ValueError("工程值超出范围")
+        except (ValueError, TypeError):
+            self._log("ERR", f"Modbus 值格式错误: {item.text()}")
+            self._refresh_modbus_table_values()
+            return
+
+        if reg.address == 0x5001 and not 1 <= reg.value <= 247:
+            self._log("ERR", "Modbus 从站地址必须在 1..247")
+            self._refresh_modbus_table_values()
+            return
+
+        reg.manual = True
+        if reg.address == 0x5001:
+            self.modbus_model.address = reg.value
+            self.address_spin.blockSignals(True)
+            self.address_spin.setValue(reg.value)
+            self.address_spin.blockSignals(False)
+            self._update_status()
+        elif reg.address in (0x5002, 0x5003, 0x5004):
+            self._apply_modbus_config_write(reg.address, reg.value)
+        self._refresh_modbus_table_values()
+        self._log(
+            "INFO",
+            f"Modbus 手动值: 0x{reg.address:04X} {reg.name} = {reg.value}",
+        )
+
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         if self._updating:
+            return
+        if self.protocol_mode == "modbus":
+            self._on_modbus_item_changed(item)
             return
 
         row = item.row()
@@ -2324,7 +2650,10 @@ class MainWindow(QMainWindow):
             self.address_spin.blockSignals(True)
             self.address_spin.setValue(self.modbus_model.address)
             self.address_spin.blockSignals(False)
-            self.modbus_panel.refresh_values()
+            self._clear_yx_overrides()
+            self._refresh_yx_simulation()
+            self._populate_category(self.category)
+            self._refresh_modbus_table_values()
             self._update_status()
             self._log("INFO", "Modbus 寄存器已恢复默认值")
             return

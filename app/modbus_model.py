@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -22,11 +23,13 @@ class ModbusRegister:
     address: int
     name: str
     kind: str = "YC"  # YC/YX/YK/FIX
-    category: str = "运行"
+    category: str = "遥测"
     factor: float = 1.0
     access: str = "R"  # R/W/RW
     value: int = 0
     manual: bool = False
+    last_result: int | None = None
+    last_time: str = ""
 
     @property
     def can_read(self) -> bool:
@@ -101,11 +104,11 @@ class ModbusModel:
     @staticmethod
     def _category_for_holding(address: int) -> str:
         if 0x2000 <= address <= 0x2FFF:
-            return "运行"
+            return "遥测"
         if 0x4000 <= address <= 0x4FFF:
-            return "历史"
+            return "遥测"
         if 0x5000 <= address <= 0x5FFF:
-            return "配置"
+            return "定值"
         return "其他"
 
     def load_xml(self, path: str | Path) -> None:
@@ -133,7 +136,7 @@ class ModbusModel:
                 category = self._category_for_holding(address)
                 if category == "其他":
                     continue
-                if category == "配置":
+                if category == "定值":
                     config_factors[address] = factor
                     # FixValDefine 通常也会定义；先建一个只读占位
                     if address not in self.holding:
@@ -173,7 +176,7 @@ class ModbusModel:
                     address,
                     name,
                     kind="YX",
-                    category="状态",
+                    category="遥信",
                     access="R",
                 )
 
@@ -191,7 +194,7 @@ class ModbusModel:
                     address,
                     name,
                     kind="YK",
-                    category="命令",
+                    category="遥控",
                     access="W",
                 )
 
@@ -203,7 +206,7 @@ class ModbusModel:
                     address,
                     "预留",
                     kind="YX",
-                    category="状态",
+                    category="遥信",
                     access="R",
                 )
 
@@ -228,14 +231,14 @@ class ModbusModel:
                     existing.factor = factor
                     existing.access = access if access != "RW" else "RW"
                     existing.kind = "FIX"
-                    existing.category = "配置"
+                    existing.category = "定值"
                 else:
                     self.holding[address] = ModbusRegister(
                         "holding",
                         address,
                         name,
                         kind="FIX",
-                        category="配置",
+                        category="定值",
                         factor=factor,
                         access=access,
                     )
@@ -250,12 +253,14 @@ class ModbusModel:
                 reg.value = value
                 reg.manual = False
         for reg in self.holding.values():
-            if reg.category != "配置":
+            if reg.category != "定值":
                 reg.value = 0
                 reg.manual = False
         for reg in self.coils.values():
             reg.value = 0
             reg.manual = False
+            reg.last_result = None
+            reg.last_time = ""
         # 默认电池组 1 工作、电池组 2 备用
         group1 = self.coils.get(0x0001)
         if group1 is not None:
@@ -263,7 +268,7 @@ class ModbusModel:
         self.address = 0x15
 
     def counts(self) -> dict[str, int]:
-        counts = {"状态": 0, "运行": 0, "历史": 0, "配置": 0, "命令": 0}
+        counts = {"遥测": 0, "遥信": 0, "遥控": 0, "定值": 0}
         for reg in list(self.holding.values()) + list(self.coils.values()):
             counts[reg.category] = counts.get(reg.category, 0) + 1
         return counts
@@ -272,7 +277,7 @@ class ModbusModel:
         registers = list(self.holding.values()) + list(self.coils.values())
         if category:
             registers = [r for r in registers if r.category == category]
-        order = {"状态": 0, "运行": 1, "历史": 2, "配置": 3, "命令": 4}
+        order = {"遥测": 0, "遥信": 1, "遥控": 2, "定值": 3}
         return sorted(
             registers,
             key=lambda r: (order.get(r.category, 99), r.area, r.address),
@@ -315,7 +320,9 @@ class ModbusModel:
             raise ValueError(f"线圈不可写 0x{address:04X}")
         reg.value = 1 if value else 0
         reg.manual = False
-        if reg.category == "命令":
+        if reg.category == "遥控":
+            reg.last_result = 0x01
+            reg.last_time = datetime.now().strftime("%H:%M:%S")
             self.last_command = (address, bool(value))
 
     def clear_manual(self) -> None:
@@ -333,7 +340,7 @@ def _set_holding(
     reg = model.holding.get(address)
     if reg is None or reg.manual:
         return
-    if reg.category == "配置" and not force:
+    if reg.category == "定值" and not force:
         return
     reg.value = max(0, min(0xFFFF, int(round(raw))))
 

@@ -550,6 +550,11 @@ def main() -> int:
     check(len(mb_model.holding) == 30, "保持寄存器 30 个")
     check(len(mb_model.coils) == 39, "线圈 39 个（32 状态 + 7 命令）")
     check(
+        mb_model.counts()
+        == {"遥测": 21, "遥信": 32, "遥控": 7, "定值": 9},
+        "按遥测/遥信/遥控/定值分类",
+    )
+    check(
         mb_model.find_holding(0x5001).value == 0x15
         and mb_model.find_holding(0x5002).value == 12
         and mb_model.find_holding(0x5003).value == 2300,
