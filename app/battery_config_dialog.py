@@ -75,7 +75,7 @@ class BatteryConfigDialog(QDialog):
         layout.addWidget(self.table, 1)
 
         self.empty_label = QLabel("")
-        self.empty_label.setStyleSheet("color: #777;")
+        self.empty_label.setObjectName("secondaryLabel")
         layout.addWidget(self.empty_label)
 
         buttons = QHBoxLayout()
@@ -86,6 +86,8 @@ class BatteryConfigDialog(QDialog):
         self.clear_btn = QPushButton("恢复默认")
         self.cancel_btn = QPushButton("取消")
         self.ok_btn = QPushButton("确定")
+        self.ok_btn.setProperty("accent", "primary")
+        self.ok_btn.setDefault(True)
         buttons.addWidget(self.clear_btn)
         buttons.addWidget(self.cancel_btn)
         buttons.addWidget(self.ok_btn)

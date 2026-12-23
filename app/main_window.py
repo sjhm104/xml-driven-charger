@@ -5,16 +5,17 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QDateTime, QSettings, QIODevice, QTimer
-from PySide6.QtGui import QBrush, QColor, QFont, QTextCharFormat, QTextCursor
+from PySide6.QtCore import Qt, QDateTime, QSettings, QIODevice, QTimer, QSize
+from PySide6.QtGui import QBrush, QColor, QTextCharFormat, QTextCursor
 from PySide6.QtSerialPort import QSerialPort, QSerialPortInfo
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -66,8 +68,20 @@ from app.protocol_defaults import (
 )
 from app.modbus_codec import ModbusCodec, ModbusFrame
 from app.modbus_engine import ModbusEngine
-from app.modbus_model import ModbusModel, apply_modbus_snapshot
+from app.modbus_model import (
+    MODEL_STATUS_COILS,
+    ModbusModel,
+    apply_modbus_snapshot,
+)
 from app.modbus_config_dialog import ModbusConfigDialog
+from app.ui_style import (
+    RED,
+    TEXT_SECONDARY,
+    apply_macos_theme,
+    category_icons,
+    mono_font,
+    repolish,
+)
 from app.xml_validator import validate_device
 
 CATEGORY_ORDER = ["YC", "YX", "YK", "FIX"]
@@ -77,7 +91,8 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("充电机模拟器 - EB90 通用规约")
-        self.resize(1180, 700)
+        self.setMinimumSize(1040, 640)
+        self.resize(1280, 780)
 
         self.app_dir = app_root()
         self.data_dir = self.app_dir / "data"
@@ -126,12 +141,17 @@ class MainWindow(QMainWindow):
         self.category = "YC"
         self._row_specs: list[tuple] = []
         self.yx_checkboxes: dict[str, QCheckBox] = {}
+        self.yx_state_labels: dict[str, QLabel] = {}
         self._yx_points: dict[str, tuple[Group, Point]] = {}
         self._yx_overrides: dict[str, bool] = {}
+        self._yx_base_values: dict[str, int] = {}
         self._modbus_yx_points: dict[str, object] = {}
+        self._xml_full_name = "未加载 XML"
+        self._category_icons = category_icons()
         self._rx_count = 0
         self._tx_count = 0
 
+        apply_macos_theme(QApplication.instance())
         self._build_ui()
         self._refresh_categories()
         self._refresh_yx_simulation()
@@ -150,12 +170,14 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ UI
 
     def _build_ui(self) -> None:
+        # 顶部第一行：串口连接
         top = QHBoxLayout()
-        top.setSpacing(6)
+        top.setSpacing(8)
 
         top.addWidget(QLabel("串口:"))
         self.port_combo = QComboBox()
-        self.port_combo.setMinimumWidth(140)
+        self.port_combo.setMinimumWidth(170)
+        self.port_combo.setMaximumWidth(320)
         self.port_combo.setToolTip(
             "电脑上 USB-RS485 适配器对应的 COM 口；A/B 接到 DTU 的电源模块 485 口"
         )
@@ -163,21 +185,22 @@ class MainWindow(QMainWindow):
         self.refresh_ports_btn = QPushButton("刷新")
         top.addWidget(self.refresh_ports_btn)
 
+        top.addSpacing(6)
         top.addWidget(QLabel("波特率:"))
         self.baud_combo = QComboBox()
+        self.baud_combo.setMinimumWidth(96)
         for baud in (9600, 19200, 38400, 57600, 115200):
             self.baud_combo.addItem(str(baud), baud)
         top.addWidget(self.baud_combo)
 
+        top.addSpacing(6)
         self.open_btn = QPushButton("打开串口")
-        self.open_btn.setMinimumWidth(96)
+        self.open_btn.setMinimumWidth(104)
+        self.open_btn.setProperty("accent", "primary")
         self.open_btn.setToolTip("必须打开串口才能收到 DTU 的轮询报文")
         top.addWidget(self.open_btn)
 
-        self.port_state_label = QLabel("串口未打开")
-        self.port_state_label.setStyleSheet(
-            "color: #c0392b; font-weight: bold;"
-        )
+        self.port_state_label = QLabel("● 串口未打开")
         top.addWidget(self.port_state_label)
 
         self.reconnect_cb = QCheckBox("自动重连")
@@ -186,12 +209,13 @@ class MainWindow(QMainWindow):
         self.reconnect_cb.setVisible(False)
         top.addStretch(1)
 
-        # 第二行：协议、地址、XML
+        # 顶部第二行：协议、Modbus 地址、XML 文件名、加载 XML、自动应答
         top2 = QHBoxLayout()
-        top2.setSpacing(6)
+        top2.setSpacing(8)
 
         top2.addWidget(QLabel("协议:"))
         self.protocol_combo = QComboBox()
+        self.protocol_combo.setMinimumWidth(136)
         self.protocol_combo.addItem("EB90", "eb90")
         self.protocol_combo.addItem("Modbus RTU", "modbus")
         top2.addWidget(self.protocol_combo)
@@ -204,15 +228,19 @@ class MainWindow(QMainWindow):
         self.address_spin.setValue(0x15)
         self.address_spin.setPrefix("0x")
         self.address_spin.setDisplayIntegerBase(16)
-        self.address_spin.setFixedWidth(70)
+        self.address_spin.setFixedWidth(82)
         self.address_spin.setVisible(False)
         top2.addWidget(self.address_spin)
 
-        top2.addSpacing(10)
+        top2.addSpacing(6)
         self.xml_name_label = QLabel("未加载 XML")
-        self.xml_name_label.setFixedWidth(170)
-        self.xml_name_label.setStyleSheet("color: #555;")
-        top2.addWidget(self.xml_name_label)
+        self.xml_name_label.setObjectName("xmlNameLabel")
+        self.xml_name_label.setMinimumWidth(160)
+        self.xml_name_label.setMaximumWidth(420)
+        self.xml_name_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        top2.addWidget(self.xml_name_label, 1)
 
         self.xml_btn = QPushButton("加载 XML...")
         top2.addWidget(self.xml_btn)
@@ -229,55 +257,125 @@ class MainWindow(QMainWindow):
             "所有组重置为协议默认值/零值；定值等待下一次 0x1B 读取"
         )
         self.reset_btn.setVisible(False)
-        top2.addStretch(1)
 
-        # 左侧：按数据类型查看
-        self.category_list = QListWidget()
-        self.category_list.setMinimumWidth(250)
-        self.category_list.setMaximumHeight(150)
+        header_card = QFrame()
+        header_card.setObjectName("headerCard")
+        header_layout = QVBoxLayout(header_card)
+        header_layout.setContentsMargins(14, 10, 14, 10)
+        header_layout.setSpacing(8)
+        header_layout.addLayout(top)
+        header_layout.addLayout(top2)
+
+        # 左侧：分类卡片
         left = QWidget()
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
-        self.category_label = QLabel("数据类型")
-        left_layout.addWidget(self.category_label)
-        left_layout.addWidget(self.category_list)
-        self.xml_summary = QLabel("未加载 XML")
-        self.xml_summary.setWordWrap(True)
-        self.xml_summary.setStyleSheet("color: #555;")
-        left_layout.addWidget(self.xml_summary)
-        self.xml_warnings = QLabel("")
-        self.xml_warnings.setWordWrap(True)
-        self.xml_warnings.setStyleSheet("color: #b35c00;")
-        left_layout.addWidget(self.xml_warnings)
+        left_layout.setSpacing(10)
 
-        self.yx_sim_group = QGroupBox("遥信模拟")
+        nav_card = QFrame()
+        nav_card.setObjectName("sideCard")
+        nav_layout = QVBoxLayout(nav_card)
+        nav_layout.setContentsMargins(10, 10, 10, 10)
+        nav_layout.setSpacing(6)
+
+        self.category_label = QLabel("数据类型")
+        self.category_label.setObjectName("sectionTitle")
+        nav_layout.addWidget(self.category_label)
+
+        self.category_list = QListWidget()
+        self.category_list.setIconSize(QSize(18, 18))
+        self.category_list.setMinimumHeight(162)
+        self.category_list.setMaximumHeight(168)
+        self.category_list.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.category_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        nav_layout.addWidget(self.category_list)
+
+        self.xml_summary = QLabel("未加载 XML")
+        self.xml_summary.setObjectName("secondaryLabel")
+        self.xml_summary.setWordWrap(True)
+        nav_layout.addWidget(self.xml_summary)
+        self.xml_warnings = QLabel("")
+        self.xml_warnings.setObjectName("secondaryLabel")
+        self.xml_warnings.setWordWrap(True)
+        nav_layout.addWidget(self.xml_warnings)
+        left_layout.addWidget(nav_card, 0)
+
+        # 左侧：遥信模拟卡片（强制与当前值分开显示）
+        self.yx_sim_group = QFrame()
+        self.yx_sim_group.setObjectName("sideCard")
         yx_sim_layout = QVBoxLayout(self.yx_sim_group)
-        yx_sim_hint = QLabel("勾选=置合位；不勾选=置分位。")
-        yx_sim_hint.setStyleSheet("color: #777;")
+        yx_sim_layout.setContentsMargins(12, 10, 12, 10)
+        yx_sim_layout.setSpacing(6)
+
+        yx_header = QHBoxLayout()
+        yx_title = QLabel("遥信模拟")
+        yx_title.setObjectName("sectionTitle")
+        yx_header.addWidget(yx_title)
+        yx_header.addStretch(1)
+        self.yx_forced_count_label = QLabel("已强制 0 项")
+        self.yx_forced_count_label.setObjectName("hintLabel")
+        yx_header.addWidget(self.yx_forced_count_label)
+        self.clear_yx_force_btn = QPushButton("清除强制")
+        self.clear_yx_force_btn.setProperty("accent", "link")
+        self.clear_yx_force_btn.setEnabled(False)
+        self.clear_yx_force_btn.setToolTip("取消所有已勾选的强制合，交回自动控制")
+        yx_header.addWidget(self.clear_yx_force_btn)
+        yx_sim_layout.addLayout(yx_header)
+
+        yx_sim_hint = QLabel(
+            "勾选 = 强制合；取消勾选 = 自动（交回模型，不保证为分）。\n"
+            "右侧徽标显示当前实际值。"
+        )
+        yx_sim_hint.setObjectName("hintLabel")
+        yx_sim_hint.setWordWrap(True)
         yx_sim_layout.addWidget(yx_sim_hint)
+
         self.yx_checks_host = QWidget()
         self.yx_checks_layout = QVBoxLayout(self.yx_checks_host)
         self.yx_checks_layout.setContentsMargins(0, 0, 0, 0)
         self.yx_checks_layout.setSpacing(2)
         yx_scroll = QScrollArea()
         yx_scroll.setWidgetResizable(True)
-        yx_scroll.setMaximumHeight(230)
+        yx_scroll.setMinimumHeight(160)
+        yx_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         yx_scroll.setWidget(self.yx_checks_host)
-        yx_sim_layout.addWidget(yx_scroll)
+        yx_sim_layout.addWidget(yx_scroll, 1)
         self.yx_sim_group.setVisible(False)
-        left_layout.addWidget(self.yx_sim_group)
+        left_layout.addWidget(self.yx_sim_group, 1)
 
-        left_layout.addStretch(1)
+        # 左侧：电池模型（仅保留参数入口，模型默认运行）
+        battery_group = QFrame()
+        self.battery_group = battery_group
+        battery_group.setObjectName("sideCard")
+        battery_layout = QHBoxLayout(battery_group)
+        battery_layout.setContentsMargins(12, 10, 12, 10)
+        battery_layout.setSpacing(8)
+        battery_title = QLabel("电池模型")
+        battery_title.setObjectName("sectionTitle")
+        battery_layout.addWidget(battery_title)
+        battery_layout.addStretch(1)
+        self.battery_config_btn = QPushButton("参数...")
+        self.battery_config_btn.setMinimumWidth(76)
+        self.battery_config_btn.setToolTip(
+            "配置电池/点值参数（电池模型默认运行，轮询对应组时才写入点表）"
+        )
+        battery_layout.addWidget(self.battery_config_btn)
+        left_layout.addWidget(battery_group, 0)
 
-        # 右侧：点表
+        # 右侧：点表卡片
         self.group_title = QLabel("未选择组")
-        font = self.group_title.font()
-        font.setBold(True)
-        self.group_title.setFont(font)
-
+        self.group_title.setObjectName("groupTitle")
         self.group_info = QLabel("")
+        self.group_info.setObjectName("secondaryLabel")
 
         info_row = QHBoxLayout()
+        info_row.setSpacing(8)
         info_row.addWidget(self.group_info)
         info_row.addStretch(1)
         self.modbus_format_label = QLabel("状态格式:")
@@ -307,6 +405,7 @@ class MainWindow(QMainWindow):
         self.table = QTableWidget(0, 9)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(30)
         self.table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
         )
@@ -317,10 +416,12 @@ class MainWindow(QMainWindow):
         )
         self.table.horizontalHeader().setStretchLastSection(True)
 
-        detail = QWidget()
+        detail = QFrame()
+        detail.setObjectName("detailCard")
         self.eb90_detail = detail
         detail_layout = QVBoxLayout(detail)
-        detail_layout.setContentsMargins(0, 0, 0, 0)
+        detail_layout.setContentsMargins(14, 10, 14, 12)
+        detail_layout.setSpacing(8)
         detail_layout.addWidget(self.group_title)
         detail_layout.addLayout(info_row)
         detail_layout.addWidget(self.table, 1)
@@ -330,17 +431,20 @@ class MainWindow(QMainWindow):
 
         frame_widget = QWidget()
         frame_layout = QVBoxLayout(frame_widget)
-        frame_layout.setContentsMargins(0, 0, 0, 0)
+        frame_layout.setContentsMargins(10, 10, 10, 10)
+        frame_layout.setSpacing(6)
         frame_header = QHBoxLayout()
+        frame_header.setSpacing(8)
         legend = QLabel(
-            '<span style="color:#c0392b; font-weight:bold;">RX</span>'
+            '<span style="color:#D70015; font-weight:bold;">RX</span>'
             ' / '
-            '<span style="color:#1565c0; font-weight:bold;">TX</span>'
+            '<span style="color:#007AFF; font-weight:bold;">TX</span>'
         )
         frame_header.addWidget(legend)
         frame_header.addStretch(1)
         frame_header.addWidget(QLabel("过滤:"))
         self.frame_filter_combo = QComboBox()
+        self.frame_filter_combo.setMinimumWidth(86)
         self.frame_filter_combo.addItems(["全部", "RX", "TX"])
         self.frame_filter_edit = QLineEdit()
         self.frame_filter_edit.setPlaceholderText("HEX")
@@ -356,7 +460,7 @@ class MainWindow(QMainWindow):
         frame_header.addWidget(self.clear_frame_btn)
         self.frame_view = QPlainTextEdit()
         self.frame_view.setReadOnly(True)
-        self.frame_view.setFont(QFont("Consolas", 9))
+        self.frame_view.setFont(mono_font(9))
         self.frame_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.frame_view.document().setMaximumBlockCount(5000)
         frame_layout.addLayout(frame_header)
@@ -365,9 +469,13 @@ class MainWindow(QMainWindow):
 
         event_widget = QWidget()
         event_layout = QVBoxLayout(event_widget)
-        event_layout.setContentsMargins(0, 0, 0, 0)
+        event_layout.setContentsMargins(10, 10, 10, 10)
+        event_layout.setSpacing(6)
         event_header = QHBoxLayout()
-        event_header.addWidget(QLabel("INFO / WARN / FAULT / REC / SKIP"))
+        event_header.setSpacing(8)
+        event_tip = QLabel("INFO / WARN / FAULT / REC / SKIP")
+        event_tip.setObjectName("secondaryLabel")
+        event_header.addWidget(event_tip)
         event_header.addStretch(1)
         self.event_autoscroll_cb = QCheckBox("自动滚动")
         self.event_autoscroll_cb.setChecked(True)
@@ -378,66 +486,36 @@ class MainWindow(QMainWindow):
         event_header.addWidget(self.clear_event_btn)
         self.event_view = QPlainTextEdit()
         self.event_view.setReadOnly(True)
-        self.event_view.setFont(QFont("Consolas", 9))
+        self.event_view.setFont(mono_font(9))
         self.event_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.event_view.document().setMaximumBlockCount(5000)
         event_layout.addLayout(event_header)
         event_layout.addWidget(self.event_view)
         self.bottom_tabs.addTab(event_widget, "运行日志")
 
-        battery_group = QGroupBox("电池模型")
-        battery_layout = QVBoxLayout(battery_group)
-        battery_layout.setSpacing(4)
-
-        row1 = QHBoxLayout()
-        self.battery_config_btn = QPushButton("参数...")
-        row1.addWidget(self.battery_config_btn)
-        row1.addStretch(1)
-        battery_layout.addLayout(row1)
-
-        row3 = QHBoxLayout()
-        self.battery_ac_cb = QCheckBox("交流供电")
-        self.battery_ac_cb.setChecked(True)
-        self.battery_phase_cbs = [
-            QCheckBox(text) for text in ("A相失电", "B相失电", "C相失电")
-        ]
-        row3.addWidget(self.battery_ac_cb)
-        for checkbox in self.battery_phase_cbs:
-            row3.addWidget(checkbox)
-        battery_layout.addLayout(row3)
-
-        row5 = QHBoxLayout()
-        self.battery_soc_label = QLabel("SOC --")
-        self.battery_voltage_label = QLabel("-- V")
-        row5.addWidget(self.battery_soc_label)
-        row5.addWidget(self.battery_voltage_label)
-        row5.addStretch(1)
-        battery_layout.addLayout(row5)
-
-        self.battery_state_label = QLabel("状态 --")
-        battery_layout.addWidget(self.battery_state_label)
-
-        left_layout.insertWidget(left_layout.count() - 1, battery_group)
-
         right = QSplitter(Qt.Orientation.Vertical)
         right.addWidget(self.eb90_detail)
         right.addWidget(self.bottom_tabs)
-        right.setSizes([520, 200])
+        right.setSizes([520, 230])
 
         left_scroll = QScrollArea()
         left_scroll.setWidgetResizable(True)
-        left_scroll.setMinimumWidth(310)
+        left_scroll.setMinimumWidth(300)
+        left_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         left_scroll.setWidget(left)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(left_scroll)
         splitter.addWidget(right)
-        splitter.setSizes([330, 850])
+        splitter.setSizes([320, 960])
 
         root = QWidget()
         root_layout = QVBoxLayout(root)
-        root_layout.addLayout(top)
-        root_layout.addLayout(top2)
+        root_layout.setContentsMargins(12, 10, 12, 8)
+        root_layout.setSpacing(8)
+        root_layout.addWidget(header_card)
         root_layout.addWidget(splitter, 1)
         self.setCentralWidget(root)
 
@@ -475,14 +553,12 @@ class MainWindow(QMainWindow):
         self.modbus_word_combo.currentIndexChanged.connect(
             self._on_modbus_word_mode_changed
         )
+        self.clear_yx_force_btn.clicked.connect(self._clear_yx_force)
 
         self._build_menu()
-
         self.battery_config_btn.clicked.connect(self._edit_battery_config)
-        self.battery_ac_cb.toggled.connect(self._on_battery_controls_changed)
-        for checkbox in self.battery_phase_cbs:
-            checkbox.toggled.connect(self._on_battery_controls_changed)
-        self._update_battery_labels()
+        self._refresh_xml_name_label()
+        self._set_xml_warnings("")
 
     def _build_menu(self) -> None:
         file_menu = self.menuBar().addMenu("文件")
@@ -556,6 +632,10 @@ class MainWindow(QMainWindow):
 
         self.protocol_mode = mode
         is_modbus = mode == "modbus"
+        self._clear_yx_overrides()
+        self.battery_model.reset()
+        self._battery_last_alarms = {}
+        self._battery_last_state = ""
         self._rx_buffer.clear()
         self._last_tx = b""
         self._last_tx_ms = 0
@@ -566,7 +646,7 @@ class MainWindow(QMainWindow):
         self._protocol_defaults = defaults_for_xml("")
         self._set_xml_name("未加载 XML")
         self.xml_summary.setText("未加载 XML")
-        self.xml_warnings.setText("")
+        self._set_xml_warnings("")
         self._clear_detail()
         self._refresh_categories()
         self._refresh_yx_simulation()
@@ -597,14 +677,15 @@ class MainWindow(QMainWindow):
         )
         self._update_status()
         if is_modbus:
+            self._apply_modbus_battery_profile()
             self._log("INFO", "协议切换为 Modbus RTU，请加载上海版 XML")
         else:
             self.battery_model.config = load_battery_config(
                 self.battery_config_path
             )
             self.battery_model.reset()
-            self._update_battery_labels()
             self._log("INFO", "协议切换为 EB90，请加载 EB90 XML")
+        self._sync_yx_sim_widgets()
 
     def _on_modbus_word_mode_changed(self, *_args) -> None:
         if self.protocol_mode != "modbus":
@@ -648,7 +729,6 @@ class MainWindow(QMainWindow):
             config.capacity_fault_soc = max(0.0, min(100.0, engineering))
         else:
             return
-        self._update_battery_labels()
         self._log(
             "INFO",
             f"Modbus 配置: 0x{address:04X} {reg.name if reg else ''} = "
@@ -674,7 +754,6 @@ class MainWindow(QMainWindow):
             self.battery_model.stop_activation()
         elif address == 0x6005:
             self.battery_model.reset()
-        self._update_battery_labels()
         self._log("MODEL", f"Modbus 遥控: {name}")
 
     def _apply_modbus_battery_profile(self) -> None:
@@ -699,7 +778,6 @@ class MainWindow(QMainWindow):
                 0.0, min(100.0, alarm.engineering)
             )
         self.battery_model.reset()
-        self._update_battery_labels()
 
     # --------------------------------------------------------------- serial
 
@@ -813,11 +891,15 @@ class MainWindow(QMainWindow):
 
     def _set_port_open(self, opened: bool) -> None:
         self.open_btn.setText("关闭串口" if opened else "打开串口")
-        self.port_state_label.setText("串口已打开" if opened else "串口未打开")
+        self.open_btn.setProperty("accent", "" if opened else "primary")
+        repolish(self.open_btn)
+        self.port_state_label.setText("● 串口已打开" if opened else "● 串口未打开")
         self.port_state_label.setStyleSheet(
-            "color: #1e8449; font-weight: bold;"
+            "color: #248A3D; background-color: #EAF8EE; font-weight: bold; "
+            "border-radius: 10px; padding: 3px 10px;"
             if opened
-            else "color: #c0392b; font-weight: bold;"
+            else "color: #D70015; background-color: #FFF0F0; font-weight: bold; "
+            "border-radius: 10px; padding: 3px 10px;"
         )
         self.port_combo.setEnabled(not opened)
         self.baud_combo.setEnabled(not opened)
@@ -881,9 +963,12 @@ class MainWindow(QMainWindow):
             return
 
         if frame.func in (0x01, 0x03):
+            area = "coil" if frame.func == 0x01 else "holding"
             apply_modbus_snapshot(
-                self.modbus_model, self.battery_model.snapshot()
+                self.modbus_model, self.battery_model.snapshot(), area=area
             )
+            if frame.func == 0x01:
+                self._apply_yx_overrides()
             self._refresh_modbus_table_values()
 
         response = self.modbus_engine.handle(frame)
@@ -906,6 +991,7 @@ class MainWindow(QMainWindow):
         self.address_spin.blockSignals(False)
         self._update_status()
         self._refresh_modbus_table_values()
+        self._sync_yx_sim_widgets()
 
     # --------------------------------------------------------------- frames
 
@@ -940,18 +1026,17 @@ class MainWindow(QMainWindow):
         if frame.func == 0x1A and frame.subtype == 0x0C:
             self.device.reset_defaults()
             self._defer_fix_values()
-            self._clear_yx_overrides()
             self._reset_model_protocol_settings()
             self._sync_model_from_point_values(
                 self.battery_model.config.point_values
             )
             self.battery_model.reset()
-            self._apply_battery_ui_to_model()
-            self._update_battery_labels()
+            self._clear_yx_overrides()
             self._battery_last_alarms = {}
             self._battery_last_state = ""
             self._log("MODEL", "DTU 遥控: 恢复出厂")
             self._populate_category(self.category)
+            self._sync_yx_sim_widgets()
 
         if frame.func == 0x02:
             control_group = self.device.find(0x02, frame.subtype)
@@ -1028,6 +1113,7 @@ class MainWindow(QMainWindow):
             and self.category == "FIX"
         ):
             self._populate_category("FIX")
+        self._sync_yx_sim_widgets()
 
     def _send_response(self, data: bytes) -> None:
         if not self.port.isOpen():
@@ -1139,10 +1225,9 @@ class MainWindow(QMainWindow):
             self._log("ERR", f"保存电池参数失败: {exc}")
 
         self.battery_model.reset()
-        self._apply_battery_ui_to_model()
         self._reset_configured_fix_groups(changed_keys)
         self._clear_model_values()
-        self._update_battery_labels()
+        self._sync_yx_sim_widgets()
         self._battery_last_alarms = {}
         self._battery_last_state = ""
         if self.category == "FIX":
@@ -1239,19 +1324,9 @@ class MainWindow(QMainWindow):
                 continue
             self._apply_model_setting(point.name, value)
 
-    def _apply_battery_ui_to_model(self) -> None:
-        self.battery_model.ac_present = self.battery_ac_cb.isChecked()
-        self.battery_model.phase_loss = [
-            checkbox.isChecked() for checkbox in self.battery_phase_cbs
-        ]
-
-    def _on_battery_controls_changed(self, *_args) -> None:
-        self._apply_battery_ui_to_model()
-        self._update_battery_labels()
-
     def _on_battery_tick(self) -> None:
+        # 后台 tick 只推进内部模型并记录状态变化，不直接改点表
         self.battery_model.tick(1.0)
-        self._update_battery_labels()
         self._log_battery_transitions()
 
     def _log_battery_transitions(self) -> None:
@@ -1295,14 +1370,19 @@ class MainWindow(QMainWindow):
     def _apply_yx_overrides(
         self, group_key: tuple[int, int] | None = None
     ) -> None:
-        for key, checked in self._yx_overrides.items():
+        for key in self._yx_overrides:
+            if key.startswith("mb:"):
+                reg = self._modbus_yx_points.get(key)
+                if reg is not None:
+                    reg.value = 1
+                continue
             entry = self._yx_points.get(key)
             if entry is None:
                 continue
             group, point = entry
             if group_key is not None and group.key != group_key:
                 continue
-            self._set_yx_bit(group, point, checked)
+            self._set_yx_bit(group, point, True)
 
     def _set_yx_bit(self, group: Group, point: Point, value: bool) -> None:
         if point.kind != "YX" or not (0 <= point.inf < 8):
@@ -1317,51 +1397,152 @@ class MainWindow(QMainWindow):
         else:
             group.data[point.fun] = group.data[point.fun] & (~mask & 0xFF)
 
-    def _on_yx_override(
-        self, key: str, label: str, checked: bool
-    ) -> None:
-        if self.protocol_mode == "modbus" and key.startswith("mb:"):
+    def _release_yx_key(self, key: str) -> None:
+        """取消强制后交回自动：模型接管的点取模型快照，其余恢复原值（默认 0）。"""
+        self._yx_overrides.pop(key, None)
+        base = self._yx_base_values.pop(key, 0)
+        snapshot = self.battery_model.snapshot()
+
+        if key.startswith("mb:"):
             reg = self._modbus_yx_points.get(key)
             if reg is None:
                 return
-            if checked:
-                reg.value = 1
-                reg.manual = True
-            else:
-                reg.value = 0
-                reg.manual = False
-            if self.category == "YX":
-                self._refresh_current_values()
-            self._log(
-                "SIM",
-                f"遥信模拟: {label} = {'合' if checked else '分'}",
-            )
+            role = MODEL_STATUS_COILS.get(reg.address)
+            value = bool(snapshot.get(role, False)) if role else bool(base)
+            reg.value = int(value)
+            reg.manual = False
             return
 
         entry = self._yx_points.get(key)
+        if entry is None:
+            return
+        group, point = entry
+        role = role_for_point(point)
+        value = (
+            bool(snapshot[role])
+            if role is not None and role in snapshot
+            else bool(base)
+        )
+        self._set_yx_bit(group, point, value)
+
+    def _on_yx_override(
+        self, key: str, label: str, checked: bool
+    ) -> None:
         if checked:
-            self._yx_overrides[key] = True
+            if self.protocol_mode == "modbus" and key.startswith("mb:"):
+                reg = self._modbus_yx_points.get(key)
+                if reg is None:
+                    return
+                self._yx_base_values.setdefault(key, int(bool(reg.value)))
+                self._yx_overrides[key] = True
+                reg.value = 1
+                reg.manual = False
+            else:
+                entry = self._yx_points.get(key)
+                if entry is None:
+                    return
+                group, point = entry
+                byte_value = (
+                    group.data[point.fun]
+                    if point.fun < len(group.data)
+                    else 0
+                )
+                old_value = (
+                    bool((byte_value >> point.inf) & 0x01)
+                    if 0 <= point.inf < 8
+                    else False
+                )
+                self._yx_base_values.setdefault(key, int(old_value))
+                self._yx_overrides[key] = True
+                self._set_yx_bit(group, point, True)
+            self._apply_yx_overrides()
+            self._log("SIM", f"遥信模拟: {label} 强制合")
         else:
-            self._yx_overrides.pop(key, None)
-            if entry is not None:
-                self._set_yx_bit(entry[0], entry[1], False)
-        self._apply_yx_overrides()
+            self._release_yx_key(key)
+            self._log("SIM", f"遥信模拟: {label} 取消强制，交回自动")
+
         if self.category == "YX":
             self._refresh_current_values()
-        self._log(
-            "SIM",
-            f"遥信模拟: {label} = {'合' if checked else '分'}",
-        )
+        self._sync_yx_sim_widgets()
 
     def _clear_yx_overrides(self) -> None:
+        """清除全部强制合，但保留当前遥信点映射（供后续勾选继续使用）。"""
+        for key in list(self._yx_overrides):
+            self._release_yx_key(key)
         self._yx_overrides.clear()
-        for key, reg in self._modbus_yx_points.items():
+        self._yx_base_values.clear()
+        for reg in self._modbus_yx_points.values():
             reg.manual = False
-        self._modbus_yx_points.clear()
         for checkbox in self.yx_checkboxes.values():
             checkbox.blockSignals(True)
             checkbox.setChecked(False)
             checkbox.blockSignals(False)
+        self._refresh_current_values()
+        self._sync_yx_sim_widgets()
+
+    def _clear_yx_force(self) -> None:
+        had_forced = bool(self._yx_overrides)
+        self._clear_yx_overrides()
+        if had_forced:
+            self._log("SIM", "遥信模拟: 已清除全部强制合，交回自动控制")
+
+    def _sync_yx_sim_widgets(self) -> None:
+        """同步遥信模拟右侧实际值徽标，避免“未勾选但显示合”造成误解。"""
+        if not hasattr(self, "yx_state_labels"):
+            return
+        on_style = (
+            "color: #D70015; background-color: #FFF0F0; font-weight: bold; "
+            "border-radius: 4px; padding: 1px 4px;"
+        )
+        off_style = (
+            "color: #6E6E73; background-color: #F2F2F7; "
+            "border-radius: 4px; padding: 1px 4px;"
+        )
+
+        for key, label in self.yx_state_labels.items():
+            forced = key in self._yx_overrides
+            if self.protocol_mode == "modbus" and key.startswith("mb:"):
+                reg = self._modbus_yx_points.get(key)
+                closed = bool(reg.value) if reg is not None else False
+            else:
+                entry = self._yx_points.get(key)
+                if entry is None:
+                    continue
+                group, point = entry
+                byte_value = (
+                    group.data[point.fun]
+                    if point.fun < len(group.data)
+                    else 0
+                )
+                closed = (
+                    bool((byte_value >> point.inf) & 0x01)
+                    if 0 <= point.inf < 8
+                    else False
+                )
+
+            if forced and closed:
+                text = "强制合"
+                tip = "当前值：合（已勾选强制合；取消勾选后交回自动控制）"
+            elif closed:
+                text = "自动合"
+                tip = "当前值：合（自动状态，未强制；来自电池模型或点表当前值）"
+            else:
+                text = "分"
+                tip = "当前值：分（自动状态，未强制）"
+            style = on_style if closed else off_style
+            if label.text() != text:
+                label.setText(text)
+            if label.styleSheet() != style:
+                label.setStyleSheet(style)
+            if label.toolTip() != tip:
+                label.setToolTip(tip)
+
+        if hasattr(self, "yx_forced_count_label"):
+            count = len(self._yx_overrides)
+            count_text = f"已强制 {count} 项"
+            if self.yx_forced_count_label.text() != count_text:
+                self.yx_forced_count_label.setText(count_text)
+            self.clear_yx_force_btn.setEnabled(count > 0)
 
     def _apply_configured_point_values(
         self, group_key: tuple[int, int] | None = None
@@ -1399,15 +1580,7 @@ class MainWindow(QMainWindow):
                         group.data.extend(b"\x00" * (end - len(group.data)))
                     group.data[point.fun:end] = b"\x00" * point.inf
         self._refresh_current_values()
-
-    def _update_battery_labels(self) -> None:
-        self.battery_soc_label.setText(f"SOC {self.battery_model.soc:.1f}%")
-        self.battery_voltage_label.setText(
-            f"电压 {self.battery_model.voltage:.2f} V"
-        )
-        self.battery_state_label.setText(
-            f"状态: {self.battery_model.state_text()}"
-        )
+        self._sync_yx_sim_widgets()
 
     def _refresh_modbus_table_values(self) -> None:
         if self.protocol_mode != "modbus" or not self._row_specs:
@@ -1552,16 +1725,50 @@ class MainWindow(QMainWindow):
         self._load_xml_path(path)
 
     def _set_xml_name(self, name: str, path: str = "") -> None:
-        metrics = self.xml_name_label.fontMetrics()
-        self.xml_name_label.setText(
-            metrics.elidedText(name, Qt.TextElideMode.ElideMiddle, 165)
-        )
+        self._xml_full_name = name
         self.xml_name_label.setToolTip(path or name)
+        self._refresh_xml_name_label()
+
+    def _refresh_xml_name_label(self) -> None:
+        if not hasattr(self, "xml_name_label"):
+            return
+        metrics = self.xml_name_label.fontMetrics()
+        width = self.xml_name_label.contentsRect().width() - 22
+        if width < 60:
+            width = 220
+        self.xml_name_label.setText(
+            metrics.elidedText(
+                self._xml_full_name, Qt.TextElideMode.ElideMiddle, width
+            )
+        )
+
+    def _set_xml_warnings(self, text: str) -> None:
+        if not hasattr(self, "xml_warnings"):
+            return
+        self.xml_warnings.setText(text)
+        object_name = "warningBox" if text.strip() else "secondaryLabel"
+        if self.xml_warnings.objectName() != object_name:
+            self.xml_warnings.setObjectName(object_name)
+            repolish(self.xml_warnings)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._refresh_xml_name_label()
+
+    def _reset_yx_state_for_switch(self) -> None:
+        """切换 XML / 协议前清空遥信残留：先复位模型，再释放强制并清空点表映射。"""
+        self._clear_yx_overrides()
+        self.battery_model.reset()
+        self._battery_last_alarms = {}
+        self._battery_last_state = ""
+        self._yx_overrides.clear()
+        self._yx_base_values.clear()
 
     def _load_xml_path(self, path: str) -> None:
         if self.protocol_mode == "modbus":
             self._load_modbus_xml_path(path)
             return
+        self._reset_yx_state_for_switch()
         try:
             self.device.load_xml(path)
             self._defer_fix_values()
@@ -1572,8 +1779,15 @@ class MainWindow(QMainWindow):
             self._sync_model_from_point_values(
                 self.battery_model.config.point_values
             )
+            self.battery_model.reset()
+            # 防御性清零所有遥信位，确保新表从零状态开始
+            for group in self.device.groups.values():
+                for point in group.points:
+                    if point.kind == "YX":
+                        self._set_yx_bit(group, point, False)
         except Exception as exc:  # noqa: BLE001 - 显示给用户即可
             self.device.clear()
+            self.battery_model.reset()
             self._formats = {}
             self._xml_stem = ""
             self._protocol_defaults = defaults_for_xml("")
@@ -1582,13 +1796,14 @@ class MainWindow(QMainWindow):
             self._set_xml_name("未加载 XML")
             self.xml_summary.setText("XML 加载失败")
             self.xml_summary.setToolTip(path)
-            self.xml_warnings.setText("⚠ XML 加载失败")
+            self._set_xml_warnings("⚠ XML 加载失败")
             self._log("ERR", f"XML 加载失败: {exc}")
             QMessageBox.critical(self, "XML 加载失败", f"{path}\n\n{exc}")
             return
 
         self._refresh_categories()
         self._refresh_yx_simulation()
+        self._populate_category(self.category)
         counts = self.device.point_counts()
         summary = (
             f"遥测 {counts['YC']} / 遥信 {counts['YX']} / "
@@ -1627,17 +1842,20 @@ class MainWindow(QMainWindow):
         if total:
             first = warnings[0] if warnings else issues[0].message
             suffix = f"（共 {total} 项）" if total > 1 else ""
-            self.xml_warnings.setText(f"⚠ {first}{suffix}")
+            self._set_xml_warnings(f"⚠ {first}{suffix}")
         else:
-            self.xml_warnings.setText("")
+            self._set_xml_warnings("")
+        self._sync_yx_sim_widgets()
 
     def _load_modbus_xml_path(self, path: str) -> None:
+        self._reset_yx_state_for_switch()
         try:
             self.modbus_model.load_xml(path)
             if not self.modbus_model.holding and not self.modbus_model.coils:
                 raise ValueError("XML 没有可用的 Modbus 寄存器/线圈")
         except Exception as exc:  # noqa: BLE001
             self.modbus_model.clear()
+            self.battery_model.reset()
             self._clear_detail()
             self._refresh_categories()
             self._refresh_yx_simulation()
@@ -1645,7 +1863,7 @@ class MainWindow(QMainWindow):
             self._set_xml_name("未加载 XML")
             self.xml_summary.setText("XML 加载失败")
             self.xml_summary.setToolTip(path)
-            self.xml_warnings.setText("⚠ XML 加载失败")
+            self._set_xml_warnings("⚠ XML 加载失败")
             self._log("ERR", f"Modbus XML 加载失败: {exc}")
             QMessageBox.critical(
                 self, "XML 加载失败", f"{path}\n\n{exc}"
@@ -1675,8 +1893,9 @@ class MainWindow(QMainWindow):
         self._set_xml_name(Path(path).stem, path)
         self.xml_summary.setText(summary)
         self.xml_summary.setToolTip(path)
-        self.xml_warnings.setText("")
+        self._set_xml_warnings("")
         self._update_status()
+        self._sync_yx_sim_widgets()
         self._log(
             "INFO",
             f"已加载 Modbus XML: {path} | {summary} | "
@@ -1737,23 +1956,57 @@ class MainWindow(QMainWindow):
 
         applied, skipped, notes = apply_preset(self.device, preset)
         self._mark_fix_read()
+        self._apply_yx_overrides()
         self._populate_category(self.category)
+        self._sync_yx_sim_widgets()
         self._log("INFO", f"预设已加载: 应用 {applied} 组，跳过 {skipped} 组")
         for note in notes:
             self._log("WARN", note)
         if applied == 0:
             QMessageBox.warning(self, "加载预设", "没有匹配到任何组")
 
+    def _add_yx_sim_row(
+        self, key: str, label: str, tooltip: str, on_changed
+    ) -> QCheckBox:
+        row_widget = QWidget()
+        row_layout = QHBoxLayout(row_widget)
+        row_layout.setContentsMargins(2, 1, 2, 1)
+        row_layout.setSpacing(6)
+
+        checkbox = QCheckBox(label)
+        checkbox.setToolTip(tooltip)
+        checkbox.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        checkbox.toggled.connect(
+            lambda checked, k=key, text=label: on_changed(k, text, checked)
+        )
+        row_layout.addWidget(checkbox, 1)
+
+        badge = QLabel("分")
+        badge.setObjectName("yxStateBadge")
+        badge.setFixedWidth(54)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        row_layout.addWidget(badge, 0)
+
+        self.yx_checks_layout.addWidget(row_widget)
+        self.yx_checkboxes[key] = checkbox
+        self.yx_state_labels[key] = badge
+        return checkbox
+
     def _refresh_yx_simulation(self) -> None:
         while self.yx_checks_layout.count():
             item = self.yx_checks_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.setParent(None)
                 widget.deleteLater()
 
         self.yx_checkboxes.clear()
+        self.yx_state_labels.clear()
         self._yx_points.clear()
         self._yx_overrides.clear()
+        self._yx_base_values.clear()
         self._modbus_yx_points.clear()
 
         if self.protocol_mode == "modbus":
@@ -1761,22 +2014,19 @@ class MainWindow(QMainWindow):
             for reg in self.modbus_model.all_registers("遥信"):
                 key = f"mb:{reg.address}"
                 label = f"[0x{reg.address:04X}] {reg.name or '(未命名)'}"
-                checkbox = QCheckBox(label)
-                checkbox.setToolTip(
-                    f"{label} | Modbus 线圈 0x{reg.address:04X}"
+                tooltip = (
+                    f"{label} | Modbus 线圈 0x{reg.address:04X}\n"
+                    "勾选 = 强制合；取消勾选 = 自动（不保证为分）"
                 )
-                checkbox.toggled.connect(
-                    lambda checked, k=key, text=label: self._on_yx_override(
-                        k, text, checked
-                    )
+                self._add_yx_sim_row(
+                    key, label, tooltip, self._on_yx_override
                 )
-                self.yx_checks_layout.addWidget(checkbox)
-                self.yx_checkboxes[key] = checkbox
                 self._modbus_yx_points[key] = reg
                 count += 1
             if count:
                 self.yx_checks_layout.addStretch(1)
             self.yx_sim_group.setVisible(bool(count))
+            self._sync_yx_sim_widgets()
             return
 
         count = 0
@@ -1786,23 +2036,20 @@ class MainWindow(QMainWindow):
                     continue
                 key = point_key(point)
                 label = f"[0x{group.fun_type:04X}] {point.name or '(未命名)'}"
-                checkbox = QCheckBox(label)
-                checkbox.setToolTip(
-                    f"{label} | 字节 {point.fun} 位 {point.inf}"
+                tooltip = (
+                    f"{label} | 字节 {point.fun} 位 {point.inf}\n"
+                    "勾选 = 强制合；取消勾选 = 自动（不保证为分）"
                 )
-                checkbox.toggled.connect(
-                    lambda checked, k=key, text=label: self._on_yx_override(
-                        k, text, checked
-                    )
+                self._add_yx_sim_row(
+                    key, label, tooltip, self._on_yx_override
                 )
-                self.yx_checks_layout.addWidget(checkbox)
-                self.yx_checkboxes[key] = checkbox
                 self._yx_points[key] = (group, point)
                 count += 1
 
         if count:
             self.yx_checks_layout.addStretch(1)
         self.yx_sim_group.setVisible(bool(count))
+        self._sync_yx_sim_widgets()
 
     def _refresh_categories(self) -> None:
         if self.protocol_mode == "modbus":
@@ -1821,6 +2068,8 @@ class MainWindow(QMainWindow):
         for kind in CATEGORY_ORDER:
             item = QListWidgetItem(f"{KIND_NAMES[kind]}  ({counts[kind]})")
             item.setData(Qt.ItemDataRole.UserRole, kind)
+            if kind in self._category_icons:
+                item.setIcon(self._category_icons[kind])
             self.category_list.addItem(item)
         self.category_list.blockSignals(False)
         self.category_list.setCurrentRow(CATEGORY_ORDER.index(current))
@@ -2333,11 +2582,11 @@ class MainWindow(QMainWindow):
     ) -> None:
         result = group.last_result
         if result is None:
-            text, color, bold = "-", "#555555", False
+            text, color, bold = "-", TEXT_SECONDARY, False
         elif result == 0x01:
-            text, color, bold = "成功", "#1e8449", True
+            text, color, bold = "成功", "#248A3D", True
         else:
-            text, color, bold = f"失败(0x{result:02X})", "#c0392b", True
+            text, color, bold = f"失败(0x{result:02X})", RED, True
         item.setText(text)
         item.setForeground(QBrush(QColor(color)))
         font = item.font()
@@ -2348,11 +2597,11 @@ class MainWindow(QMainWindow):
     def _style_modbus_yk_result(self, item: QTableWidgetItem, reg) -> None:
         result = reg.last_result
         if result is None:
-            text, color, bold = "-", "#555555", False
+            text, color, bold = "-", TEXT_SECONDARY, False
         elif result == 0x01:
-            text, color, bold = "成功", "#1e8449", True
+            text, color, bold = "成功", "#248A3D", True
         else:
-            text, color, bold = f"失败(0x{result:02X})", "#c0392b", True
+            text, color, bold = f"失败(0x{result:02X})", RED, True
         item.setText(text)
         item.setForeground(QBrush(QColor(color)))
         font = item.font()
@@ -2363,11 +2612,15 @@ class MainWindow(QMainWindow):
     def _style_yx_item(self, item: QTableWidgetItem, closed: bool) -> None:
         item.setText("合" if closed else "分")
         item.setForeground(
-            QBrush(QColor("#c0392b" if closed else "#2c3e50"))
+            QBrush(QColor(RED if closed else TEXT_SECONDARY))
         )
         font = item.font()
         font.setBold(closed)
         item.setFont(font)
+        if closed:
+            item.setBackground(QBrush(QColor("#FFF0F0")))
+        else:
+            item.setData(Qt.ItemDataRole.BackgroundRole, None)
         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
     def _refresh_numeric_row(self, group: Group, point: Point, row: int) -> None:
@@ -2661,14 +2914,17 @@ class MainWindow(QMainWindow):
             self._populate_category(self.category)
             self._refresh_modbus_table_values()
             self._update_status()
+            self._sync_yx_sim_widgets()
             self._log("INFO", "Modbus 寄存器已恢复默认值")
             return
         if not self.device.groups:
             return
         self.device.reset_defaults()
         self._defer_fix_values()
+        self.battery_model.reset()
         self._clear_yx_overrides()
         self._populate_category(self.category)
+        self._sync_yx_sim_widgets()
         self._log("INFO", "所有组已重置为协议默认值/零值；定值等待 0x1B 读取")
 
     # ------------------------------------------------------------------ misc
@@ -2714,7 +2970,7 @@ class MainWindow(QMainWindow):
             self._append_frame_line(record)
 
     def _append_frame_line(self, record: dict) -> None:
-        color = "#c0392b" if record["tag"] == "RX" else "#1565c0"
+        color = RED if record["tag"] == "RX" else "#007AFF"
         cursor = self.frame_view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         char_format = QTextCharFormat()

@@ -69,6 +69,8 @@ class PointFormatDialog(QDialog):
         buttons.addStretch(1)
         self.cancel_btn = QPushButton("取消")
         self.ok_btn = QPushButton("确定")
+        self.ok_btn.setProperty("accent", "primary")
+        self.ok_btn.setDefault(True)
         buttons.addWidget(self.cancel_btn)
         buttons.addWidget(self.ok_btn)
         layout.addLayout(buttons)

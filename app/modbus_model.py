@@ -61,6 +61,15 @@ CONFIG_DEFAULTS: dict[int, int] = {
     0x5009: 0,  # 内阻测试间隔 天
 }
 
+# 电池模型真正驱动的状态线圈：地址 -> 模型快照字段。
+# 其余状态位（含 0x0001 电池组1工作状态）默认保持 0/当前值，不由模型强制写成“合”。
+MODEL_STATUS_COILS: dict[int, str] = {
+    0x0003: "undervoltage",
+    0x000D: "capacity_fault",
+    0x0011: "ac_loss",
+    0x0012: "activation",
+}
+
 
 class ModbusModel:
     def __init__(self) -> None:
@@ -352,40 +361,32 @@ def _set_coil(model: ModbusModel, address: int, value: bool) -> None:
 
 
 def apply_modbus_snapshot(
-    model: ModbusModel, snapshot: dict
+    model: ModbusModel, snapshot: dict, area: str | None = None
 ) -> None:
-    """把电池模型状态写入运行/历史寄存器和状态线圈。"""
-    _set_holding(model, 0x2001, snapshot.get("battery_voltage", 0) * 1000)
-    _set_holding(model, 0x2002, 0)
-    _set_holding(model, 0x2003, snapshot.get("capacitor_voltage", 0) * 1000)
-    _set_holding(model, 0x2004, snapshot.get("charge_current", 0) * 1000)
-    _set_holding(model, 0x2005, snapshot.get("discharge_current", 0) * 1000)
-    _set_holding(
-        model, 0x2006, snapshot.get("current_discharge_minutes", 0)
-    )
-    for address in (0x2007, 0x2008, 0x2009, 0x200A, 0x200B):
-        _set_holding(model, address, 0)
+    """把电池模型状态写入对应区域。
 
-    # 0x0001：组1工作、组2备用、组1欠压、组1容量故障
-    _set_coil(model, 0x0001, True)
-    _set_coil(model, 0x0002, False)
-    _set_coil(model, 0x0003, bool(snapshot.get("undervoltage", False)))
-    _set_coil(model, 0x0004, False)
-    _set_coil(model, 0x0005, False)
-    _set_coil(model, 0x0006, False)
-    for address in (0x0007, 0x0008, 0x0009, 0x000A, 0x000B, 0x000C):
-        _set_coil(model, address, False)
-    _set_coil(model, 0x000D, bool(snapshot.get("capacity_fault", False)))
-    _set_coil(model, 0x000E, False)
-    _set_coil(model, 0x000F, False)
-    _set_coil(model, 0x0010, False)
-    # 0x0011：交流失电、活化状态、输出故障、操作电压欠压
-    _set_coil(model, 0x0011, bool(snapshot.get("ac_loss", False)))
-    _set_coil(model, 0x0012, bool(snapshot.get("activation", False)))
-    _set_coil(model, 0x0013, False)
-    _set_coil(model, 0x0014, False)
+    area="holding"：只写保持寄存器（FC03 轮询时调用）。
+    area="coil"：只写模型接管的 4 个状态线圈（FC01 轮询时调用）。
+    area=None：两者都写（兼容直接调用）。
+    注意：不再默认把 0x0001 置为合，也不覆盖非模型接管的状态线圈。
+    """
+    if area in (None, "holding"):
+        _set_holding(model, 0x2001, snapshot.get("battery_voltage", 0) * 1000)
+        _set_holding(model, 0x2002, 0)
+        _set_holding(model, 0x2003, snapshot.get("capacitor_voltage", 0) * 1000)
+        _set_holding(model, 0x2004, snapshot.get("charge_current", 0) * 1000)
+        _set_holding(model, 0x2005, snapshot.get("discharge_current", 0) * 1000)
+        _set_holding(
+            model, 0x2006, snapshot.get("current_discharge_minutes", 0)
+        )
+        for address in (0x2007, 0x2008, 0x2009, 0x200A, 0x200B):
+            _set_holding(model, address, 0)
 
-    _set_holding(model, 0x4003, snapshot.get("max_discharge_minutes", 0))
-    _set_holding(model, 0x4005, 0)
-    _set_holding(model, 0x4009, snapshot.get("soc", 0) * 100)
-    _set_holding(model, 0x400A, 0)
+        _set_holding(model, 0x4003, snapshot.get("max_discharge_minutes", 0))
+        _set_holding(model, 0x4005, 0)
+        _set_holding(model, 0x4009, snapshot.get("soc", 0) * 100)
+        _set_holding(model, 0x400A, 0)
+
+    if area in (None, "coil"):
+        for address, role in MODEL_STATUS_COILS.items():
+            _set_coil(model, address, bool(snapshot.get(role, False)))
