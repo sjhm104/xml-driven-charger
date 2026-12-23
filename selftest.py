@@ -710,17 +710,51 @@ def run_gui_selftest(check) -> bool:
     win._port_scan_timer.stop()
     win._reconnect_timer.stop()
     try:
+        from PySide6.QtWidgets import QLabel
+
         removed_attrs = (
             "battery_ac_cb",
             "battery_phase_cbs",
             "battery_soc_label",
             "battery_voltage_label",
             "battery_state_label",
+            "yx_forced_count_label",
         )
         check(
             all(not hasattr(win, name) for name in removed_attrs),
-            "电池模型下多余的交流/三相/SOC/电压/状态控件已移除",
+            "电池模型多余控件与旧强制计数标签已移除",
         )
+        win.resize(1280, 780)
+        win.show()
+        app.processEvents()
+        proto_labels = [
+            lb
+            for lb in win.findChildren(QLabel)
+            if lb.text() == "协议:" and lb.isVisibleTo(win)
+        ]
+        assert proto_labels, "找不到协议标签"
+        proto_gap = (
+            win.protocol_combo.geometry().left()
+            - proto_labels[0].geometry().right()
+            - 1
+        )
+        serial_gap = None
+        for lb in win.findChildren(QLabel):
+            if lb.text() == "串口:" and lb.isVisibleTo(win):
+                serial_gap = (
+                    win.port_combo.geometry().left() - lb.geometry().right() - 1
+                )
+                break
+        check(
+            0 <= proto_gap <= 12 and serial_gap is not None and 0 <= serial_gap <= 12,
+            f"标签与下拉框间距紧凑（协议 {proto_gap}px / 串口 {serial_gap}px）",
+        )
+        check(
+            win.clear_yx_force_btn.isEnabled()
+            and not win.clear_yx_force_btn.property("accent"),
+            "遥信操作按钮常亮且为正常高对比按钮样式",
+        )
+        win.hide()
         check(
             not win._open_port(silent=True),
             "未加载 XML 时拒绝打开串口",
@@ -728,7 +762,7 @@ def run_gui_selftest(check) -> bool:
 
         # ---- EB90 ----
         win._load_xml_path(str(XML_PATH))
-        check(win.device.groups and not win._yx_overrides, "EB90 XML 加载成功")
+        check(win.device.groups and not win._yx_manual, "EB90 XML 加载成功")
         all_yx_zero = all(
             not (group.data[p.fun] & (1 << p.inf))
             for group in win.device.groups.values()
@@ -739,7 +773,7 @@ def run_gui_selftest(check) -> bool:
             all_yx_zero
             and all(not cb.isChecked() for cb in win.yx_checkboxes.values())
             and all(lb.text() == "分" for lb in win.yx_state_labels.values()),
-            "EB90 初始遥信全部为分且徽标同步显示分",
+            "EB90 初始遥信全部为分，复选框均未勾选",
         )
 
         win.category = "YX"
@@ -757,7 +791,7 @@ def run_gui_selftest(check) -> bool:
                     return row
             raise AssertionError("找不到期望的遥信行")
 
-        # 非模型接管点：勾选=强制合，取消后恢复原值（分），徽标实时一致
+        # 普通点：勾选=合，取消勾选=分，表格/徽标/位一致
         non_role_point = win.device.find(1, 4).points
         target = next(
             p
@@ -765,29 +799,29 @@ def run_gui_selftest(check) -> bool:
             if role_for_point(p) is None and 0 <= p.inf < 8
         )
         key = point_key(target)
-        win.yx_checkboxes[key].setChecked(True)
         row = row_of_point(target.group_no, target.entry_no, target.fun, target.inf)
+        win.yx_checkboxes[key].setChecked(True)
         item = win.table.item(row, 4)
         check(
             item.text() == "合"
             and item.font().bold()
-            and win.yx_state_labels[key].text() == "强制合",
-            "勾选遥信后表格与徽标均显示强制合（红色加粗）",
+            and win.yx_state_labels[key].text() == "合"
+            and win.yx_checkboxes[key].isChecked(),
+            "勾选遥信后实际位=合，表格红粗合，右侧徽标为合，复选框勾选",
         )
         win.yx_checkboxes[key].setChecked(False)
         item = win.table.item(row, 4)
         check(
             item.text() == "分"
             and win.yx_state_labels[key].text() == "分"
-            and key not in win._yx_overrides,
-            "取消非模型点强制后恢复分，复选框与徽标一致",
+            and not win.yx_checkboxes[key].isChecked(),
+            "取消勾选后实际位=分，表格与徽标均为分，复选框未勾选",
         )
 
-        # 模型接管点：未勾选但模型为真时，徽标明确显示“自动合”
+        # 模型驱动点：模型写成合时复选框自动勾选；用户取消后按用户分保持；交回模型后再跟随模型
         win.battery_model.start_activation()
         win._apply_battery_snapshot((1, 2))
         win._refresh_current_values()
-        win._sync_yx_sim_widgets()
         act_point = next(
             p
             for p in win.device.find(1, 2).points
@@ -798,31 +832,55 @@ def run_gui_selftest(check) -> bool:
             act_point.group_no, act_point.entry_no, act_point.fun, act_point.inf
         )
         check(
-            not win.yx_checkboxes[act_key].isChecked()
+            win.yx_checkboxes[act_key].isChecked()
             and win.table.item(act_row, 4).text() == "合"
-            and win.table.item(act_row, 4).font().bold()
-            and win.yx_state_labels[act_key].text() == "自动合",
-            "模型导致合位时复选框保持未勾选，但徽标明确显示自动合",
+            and win.yx_state_labels[act_key].text() == "合",
+            "模型把状态写成合时，复选框自动勾选、徽标只显示合",
         )
-        # 强制后再取消：交回模型，徽标仍显示自动合（不伪装成分）
-        win.yx_checkboxes[act_key].setChecked(True)
         win.yx_checkboxes[act_key].setChecked(False)
+        win._apply_battery_snapshot((1, 2))
+        win._refresh_current_values()
         check(
             not win.yx_checkboxes[act_key].isChecked()
-            and win.yx_state_labels[act_key].text() == "自动合",
-            "模型有效时取消强制显示自动合而非伪造分",
+            and win.yx_state_labels[act_key].text() == "分"
+            and win.table.item(act_row, 4).text() == "分",
+            "用户取消勾选后实际写分，轮询不被模型改回，复选框保持未勾选",
+        )
+        win._clear_yx_overrides()
+        win._apply_battery_snapshot((1, 2))
+        win._refresh_current_values()
+        check(
+            win.yx_checkboxes[act_key].isChecked()
+            and win.yx_state_labels[act_key].text() == "合",
+            "清除手动指定交回模型后，模型为合则复选框再次自动勾选",
         )
         win.battery_model.stop_activation()
         win._apply_battery_snapshot((1, 2))
         win._refresh_current_values()
-        win._sync_yx_sim_widgets()
         check(
-            win.yx_state_labels[act_key].text() == "分"
+            not win.yx_checkboxes[act_key].isChecked()
+            and win.yx_state_labels[act_key].text() == "分"
             and win.table.item(act_row, 4).text() == "分",
-            "模型退出活化后轮询写入分，徽标同步为分",
+            "模型退出活化写为分后，复选框自动取消勾选、徽标为分",
         )
 
-        # 制造残留：勾选多个 + 模型 activation=True + 预设写入位
+        # 全部置分按钮
+        keys_checked = [
+            point_key(p)
+            for p in win.device.find(1, 4).points
+            if role_for_point(p) is None and 0 <= p.inf < 8
+        ][:2]
+        for k in keys_checked:
+            win.yx_checkboxes[k].setChecked(True)
+        win.clear_yx_force_btn.click()
+        check(
+            not win._yx_manual
+            and all(not cb.isChecked() for cb in win.yx_checkboxes.values())
+            and all(lb.text() == "分" for lb in win.yx_state_labels.values()),
+            "点击全部置分后所有复选框取消、徽标为分",
+        )
+
+        # 制造残留：勾选多个 + 模型 activation=True + 历史写入位
         preset_key = next(
             k
             for k, (g, p) in win._yx_points.items()
@@ -830,7 +888,7 @@ def run_gui_selftest(check) -> bool:
         )
         win.yx_checkboxes[preset_key].setChecked(True)
         win.battery_model.start_activation()
-        win.device.find(1, 4).data[1] |= 0xFF  # 模拟预设/历史数据写入的位
+        win.device.find(1, 4).data[1] |= 0xFF
 
         with tempfile.TemporaryDirectory() as temp_dir:
             next_xml = Path(temp_dir) / "SWITCH_TEST.xml"
@@ -848,7 +906,7 @@ def run_gui_selftest(check) -> bool:
             )
             win._load_xml_path(str(next_xml))
             check(
-                not win._yx_overrides
+                not win._yx_manual
                 and all(
                     not cb.isChecked() for cb in win.yx_checkboxes.values()
                 )
@@ -858,20 +916,16 @@ def run_gui_selftest(check) -> bool:
                     for p in g.points
                     if p.kind == "YX"
                 ),
-                "切换 XML 后旧勾选、覆盖与遥信位全部清空",
+                "切换 XML 后旧勾选、手动指定与遥信位全部清空",
             )
-            # 再模拟 DTU 轮询，旧模型状态也不能把新 XML 遥信写回合
             win._apply_battery_snapshot()
             win._sync_yx_sim_widgets()
             check(
                 all(
-                    not (g.data[p.fun] & (1 << p.inf))
-                    for g in win.device.groups.values()
-                    for p in g.points
-                    if p.kind == "YX"
+                    not cb.isChecked() for cb in win.yx_checkboxes.values()
                 )
                 and all(lb.text() == "分" for lb in win.yx_state_labels.values()),
-                "切换 XML 后电池模型状态已复位，轮询不会产生残留合位",
+                "切换 XML 后电池模型已复位，轮询不会产生残留合位/勾选",
             )
 
         # ---- Modbus ----
@@ -889,13 +943,9 @@ def run_gui_selftest(check) -> bool:
         )
         check(
             win.modbus_model.coils[0x0001].value == 0
-            and all(
-                r.value == 0
-                for r in win.modbus_model.coils.values()
-                if r.kind == "YX"
-            )
+            and all(not cb.isChecked() for cb in win.yx_checkboxes.values())
             and all(lb.text() == "分" for lb in win.yx_state_labels.values()),
-            "Modbus FC01 轮询后无默认合位，徽标均为分",
+            "Modbus FC01 轮询后无默认合位，复选框均未勾选",
         )
 
         coil1_key = "mb:1"
@@ -905,30 +955,51 @@ def run_gui_selftest(check) -> bool:
         )
         check(
             win.modbus_model.coils[0x0001].value == 1
-            and win.yx_state_labels[coil1_key].text() == "强制合",
-            "Modbus 强制合在模型刷新后仍保持合，徽标显示强制合",
+            and win.yx_checkboxes[coil1_key].isChecked()
+            and win.yx_state_labels[coil1_key].text() == "合",
+            "Modbus 勾选后置合且轮询保持合，复选框勾选、徽标为合",
         )
         win.yx_checkboxes[coil1_key].setChecked(False)
         check(
             win.modbus_model.coils[0x0001].value == 0
+            and not win.yx_checkboxes[coil1_key].isChecked()
             and win.yx_state_labels[coil1_key].text() == "分",
-            "Modbus 取消非模型点强制后恢复分",
+            "Modbus 取消勾选后写分，复选框不勾选",
         )
 
-        # 强制其他点再执行清除覆盖，映射表不能被误清空
-        other_mb_key = next(
-            k for k in win.yx_checkboxes if k not in (coil1_key, "mb:18")
+        # Modbus 模型状态线圈：模型置合自动勾选，用户取消后保持分
+        win.battery_model.start_activation()
+        win._handle_modbus_frame(
+            ModbusCodec.extract(bytearray(status_req))[0]
         )
-        win.yx_checkboxes[other_mb_key].setChecked(True)
+        check(
+            win.modbus_model.coils[0x0012].value == 1
+            and win.yx_checkboxes["mb:18"].isChecked()
+            and win.yx_state_labels["mb:18"].text() == "合",
+            "Modbus 模型活化位为合时复选框自动勾选",
+        )
+        win.yx_checkboxes["mb:18"].setChecked(False)
+        win._handle_modbus_frame(
+            ModbusCodec.extract(bytearray(status_req))[0]
+        )
+        check(
+            win.modbus_model.coils[0x0012].value == 0
+            and not win.yx_checkboxes["mb:18"].isChecked(),
+            "Modbus 用户取消活化勾选后线圈保持 0、复选框不勾选",
+        )
+        win.battery_model.stop_activation()
+        win.clear_yx_force_btn.click()
+
+        # 清除手动后映射仍可用
         win._clear_yx_overrides()
         win.yx_checkboxes["mb:1"].setChecked(True)
         check(
             win.modbus_model.coils[0x0001].value == 1,
-            "清除强制后遥信映射仍可用（不丢 _modbus_yx_points）",
+            "清除手动后遥信映射仍可用（不丢 _modbus_yx_points）",
         )
         win.yx_checkboxes["mb:1"].setChecked(False)
 
-        # FC03 只写保持寄存器，不改状态线圈
+        # FC03 只写保持寄存器，不改状态线圈；外部改线圈后复选框同步
         win.modbus_model.coils[0x0007].value = 1
         read_holding = ModbusCodec.build(
             0x15, 3, bytes.fromhex("20 01 00 0B")
@@ -937,8 +1008,9 @@ def run_gui_selftest(check) -> bool:
             ModbusCodec.extract(bytearray(read_holding))[0]
         )
         check(
-            win.modbus_model.coils[0x0007].value == 1,
-            "Modbus FC03 查询不改动状态线圈",
+            win.modbus_model.coils[0x0007].value == 1
+            and win.yx_checkboxes["mb:7"].isChecked(),
+            "Modbus FC03 不改动状态线圈，且外部置合的线圈自动勾选复选框",
         )
 
         # 切换/重载 Modbus XML 后无残留
@@ -947,7 +1019,7 @@ def run_gui_selftest(check) -> bool:
         win.battery_model.start_activation()
         win._load_modbus_xml_path(str(MODBUS_XML_PATH))
         check(
-            not win._yx_overrides
+            not win._yx_manual
             and all(
                 r.value == 0
                 for r in win.modbus_model.coils.values()
@@ -956,8 +1028,23 @@ def run_gui_selftest(check) -> bool:
             and all(
                 not cb.isChecked() for cb in win.yx_checkboxes.values()
             ),
-            "重载 Modbus XML 后线圈/强制/复选框无残留",
+            "重载 Modbus XML 后线圈/手动指定/复选框无残留",
         )
+
+        # 窗口可见且当前表格有 Modbus 行时切回 EB90，不得因行规格混用崩溃
+        win.category = "YX"
+        win._populate_category("YX")
+        win.show()
+        app.processEvents()
+        win.protocol_combo.setCurrentIndex(win.protocol_combo.findData("eb90"))
+        app.processEvents()
+        check(
+            win.protocol_mode == "eb90"
+            and not win.device.groups
+            and all(not cb.isChecked() for cb in win.yx_checkboxes.values()),
+            "窗口可见且有 Modbus 行时切回 EB90 不崩溃且无残留勾选",
+        )
+        win.hide()
 
         # 对话框可正常构建
         bdlg = BatteryConfigDialog(win, win.battery_model.config, win.device)

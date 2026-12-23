@@ -23,10 +23,10 @@ BG_WINDOW = "#F5F5F7"
 BG_CARD = "#FFFFFF"
 BORDER_CARD = "#E4E4E9"
 TEXT_PRIMARY = "#1D1D1F"
-TEXT_SECONDARY = "#6E6E73"
+TEXT_SECONDARY = "#3A3A3C"
 ACCENT = "#007AFF"
 RED = "#D70015"
-BLUE_TX = "#007AFF"
+BLUE_TX = "#0062CC"
 GREEN = "#248A3D"
 AMBER = "#B25000"
 
@@ -77,7 +77,7 @@ def _draw_check(painter: QPainter) -> None:
     )
 
 
-def _draw_chevron(points: list[tuple[float, float]], color: str = "#6E6E73") -> None:
+def _draw_chevron(points: list[tuple[float, float]], color: str = "#3A3A3C") -> None:
     def _inner(painter: QPainter) -> None:
         pen = QPen(QColor(color), 1.6)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -269,7 +269,7 @@ QLabel#secondaryLabel, QLabel#hintLabel {{
     color: {TEXT_SECONDARY};
 }}
 QLabel#hintLabel {{
-    font-size: 8pt;
+    font-size: 9pt;
 }}
 QLabel#groupTitle {{
     font-size: 14pt;
@@ -277,23 +277,23 @@ QLabel#groupTitle {{
     color: {TEXT_PRIMARY};
 }}
 QLabel#xmlNameLabel {{
-    background-color: #F2F2F7;
-    color: #3A3A3C;
+    background-color: #F0F0F4;
+    color: #1D1D1F;
     border-radius: 6px;
     padding: 4px 10px;
 }}
 QLabel#yxStateBadge {{
-    font-size: 8pt;
+    font-size: 9pt;
     padding: 1px 5px;
     border-radius: 4px;
 }}
 QLabel#warningBox {{
-    color: {AMBER};
+    color: #9A4500;
     background-color: #FFF8EB;
     border: 1px solid #F3D9A4;
     border-radius: 6px;
     padding: 6px 8px;
-    font-size: 8pt;
+    font-size: 9pt;
 }}
 QLabel#xmlWarningPlain {{
     color: {AMBER};
@@ -337,26 +337,6 @@ QPushButton[accent="primary"]:disabled {{
     border-color: #A8D0FF;
     color: #F5F9FF;
 }}
-QPushButton[accent="link"] {{
-    background-color: transparent;
-    border: none;
-    color: {ACCENT};
-    padding: 2px 6px;
-    min-height: 20px;
-}}
-QPushButton[accent="link"]:hover {{
-    color: #0062CC;
-    background-color: #EEF5FF;
-}}
-QPushButton[accent="link"]:pressed {{
-    color: #0055B3;
-    background-color: #E0EEFF;
-}}
-QPushButton[accent="link"]:disabled {{
-    color: #B8D8FF;
-    background-color: transparent;
-}}
-
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
     background-color: #FFFFFF;
     border: 1px solid #D2D2D7;
@@ -470,11 +450,11 @@ QListWidget::item {{
     color: {TEXT_PRIMARY};
 }}
 QListWidget::item:hover {{
-    background-color: #F0F0F5;
+    background-color: #F2F2F6;
 }}
 QListWidget::item:selected {{
-    background-color: {ACCENT};
-    color: #FFFFFF;
+    background-color: #E7E7ED;
+    color: {TEXT_PRIMARY};
     font-weight: 600;
 }}
 
@@ -524,7 +504,7 @@ QTabWidget::pane {{
 }}
 QTabBar::tab {{
     background: #ECECF1;
-    color: {TEXT_SECONDARY};
+    color: #1D1D1F;
     padding: 5px 14px;
     margin-right: 4px;
     border-radius: 6px;
@@ -664,6 +644,7 @@ def apply_macos_theme(app: QApplication | None = None) -> None:
     palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#FFFFFF"))
     palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#FFFFFF"))
     palette.setColor(QPalette.ColorRole.ToolTipText, QColor(TEXT_PRIMARY))
+    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#5A5A60"))
     app.setPalette(palette)
 
     app.setStyleSheet(build_stylesheet(ensure_theme_assets()))

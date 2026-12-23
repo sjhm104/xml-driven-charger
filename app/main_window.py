@@ -68,13 +68,10 @@ from app.protocol_defaults import (
 )
 from app.modbus_codec import ModbusCodec, ModbusFrame
 from app.modbus_engine import ModbusEngine
-from app.modbus_model import (
-    MODEL_STATUS_COILS,
-    ModbusModel,
-    apply_modbus_snapshot,
-)
+from app.modbus_model import ModbusModel, apply_modbus_snapshot
 from app.modbus_config_dialog import ModbusConfigDialog
 from app.ui_style import (
+    BLUE_TX,
     RED,
     TEXT_SECONDARY,
     apply_macos_theme,
@@ -143,8 +140,8 @@ class MainWindow(QMainWindow):
         self.yx_checkboxes: dict[str, QCheckBox] = {}
         self.yx_state_labels: dict[str, QLabel] = {}
         self._yx_points: dict[str, tuple[Group, Point]] = {}
-        self._yx_overrides: dict[str, bool] = {}
-        self._yx_base_values: dict[str, int] = {}
+        # 用户手动指定过的遥信值（True=合 / False=分）；未指定的点跟随模型/点表
+        self._yx_manual: dict[str, bool] = {}
         self._modbus_yx_points: dict[str, object] = {}
         self._xml_full_name = "未加载 XML"
         self._category_icons = category_icons()
@@ -169,15 +166,27 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ UI
 
+    @staticmethod
+    def _field_label(text: str) -> QLabel:
+        """表单标签固定宽度，不被拉伸撑出文字与输入框之间的大空隙。"""
+        label = QLabel(text)
+        label.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+        )
+        return label
+
     def _build_ui(self) -> None:
         # 顶部第一行：串口连接
         top = QHBoxLayout()
-        top.setSpacing(8)
+        top.setSpacing(6)
 
-        top.addWidget(QLabel("串口:"))
+        top.addWidget(self._field_label("串口:"))
         self.port_combo = QComboBox()
-        self.port_combo.setMinimumWidth(170)
-        self.port_combo.setMaximumWidth(320)
+        self.port_combo.setMinimumWidth(190)
+        self.port_combo.setMaximumWidth(280)
+        self.port_combo.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
         self.port_combo.setToolTip(
             "电脑上 USB-RS485 适配器对应的 COM 口；A/B 接到 DTU 的电源模块 485 口"
         )
@@ -185,15 +194,15 @@ class MainWindow(QMainWindow):
         self.refresh_ports_btn = QPushButton("刷新")
         top.addWidget(self.refresh_ports_btn)
 
-        top.addSpacing(6)
-        top.addWidget(QLabel("波特率:"))
+        top.addSpacing(10)
+        top.addWidget(self._field_label("波特率:"))
         self.baud_combo = QComboBox()
-        self.baud_combo.setMinimumWidth(96)
+        self.baud_combo.setFixedWidth(108)
         for baud in (9600, 19200, 38400, 57600, 115200):
             self.baud_combo.addItem(str(baud), baud)
         top.addWidget(self.baud_combo)
 
-        top.addSpacing(6)
+        top.addSpacing(10)
         self.open_btn = QPushButton("打开串口")
         self.open_btn.setMinimumWidth(104)
         self.open_btn.setProperty("accent", "primary")
@@ -201,6 +210,9 @@ class MainWindow(QMainWindow):
         top.addWidget(self.open_btn)
 
         self.port_state_label = QLabel("● 串口未打开")
+        self.port_state_label.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+        )
         top.addWidget(self.port_state_label)
 
         self.reconnect_cb = QCheckBox("自动重连")
@@ -211,16 +223,16 @@ class MainWindow(QMainWindow):
 
         # 顶部第二行：协议、Modbus 地址、XML 文件名、加载 XML、自动应答
         top2 = QHBoxLayout()
-        top2.setSpacing(8)
+        top2.setSpacing(6)
 
-        top2.addWidget(QLabel("协议:"))
+        top2.addWidget(self._field_label("协议:"))
         self.protocol_combo = QComboBox()
-        self.protocol_combo.setMinimumWidth(136)
+        self.protocol_combo.setFixedWidth(150)
         self.protocol_combo.addItem("EB90", "eb90")
         self.protocol_combo.addItem("Modbus RTU", "modbus")
         top2.addWidget(self.protocol_combo)
 
-        self.address_label = QLabel("地址:")
+        self.address_label = self._field_label("地址:")
         self.address_label.setVisible(False)
         top2.addWidget(self.address_label)
         self.address_spin = QSpinBox()
@@ -232,22 +244,26 @@ class MainWindow(QMainWindow):
         self.address_spin.setVisible(False)
         top2.addWidget(self.address_spin)
 
-        top2.addSpacing(6)
+        top2.addSpacing(12)
         self.xml_name_label = QLabel("未加载 XML")
         self.xml_name_label.setObjectName("xmlNameLabel")
-        self.xml_name_label.setMinimumWidth(160)
-        self.xml_name_label.setMaximumWidth(420)
+        self.xml_name_label.setFixedWidth(300)
         self.xml_name_label.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
         )
-        top2.addWidget(self.xml_name_label, 1)
+        top2.addWidget(self.xml_name_label)
 
         self.xml_btn = QPushButton("加载 XML...")
         top2.addWidget(self.xml_btn)
 
+        top2.addSpacing(6)
         self.auto_cb = QCheckBox("自动应答")
         self.auto_cb.setChecked(True)
+        self.auto_cb.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+        )
         top2.addWidget(self.auto_cb)
+        top2.addStretch(1)
 
         # 暂停/重置移到菜单，顶部保持紧凑
         self.pause_cb = QCheckBox("暂停应答")
@@ -304,7 +320,7 @@ class MainWindow(QMainWindow):
         nav_layout.addWidget(self.xml_warnings)
         left_layout.addWidget(nav_card, 0)
 
-        # 左侧：遥信模拟卡片（强制与当前值分开显示）
+        # 左侧：遥信模拟卡片（勾选=合，不勾选=分，始终与实际状态同步）
         self.yx_sim_group = QFrame()
         self.yx_sim_group.setObjectName("sideCard")
         yx_sim_layout = QVBoxLayout(self.yx_sim_group)
@@ -316,19 +332,13 @@ class MainWindow(QMainWindow):
         yx_title.setObjectName("sectionTitle")
         yx_header.addWidget(yx_title)
         yx_header.addStretch(1)
-        self.yx_forced_count_label = QLabel("已强制 0 项")
-        self.yx_forced_count_label.setObjectName("hintLabel")
-        yx_header.addWidget(self.yx_forced_count_label)
-        self.clear_yx_force_btn = QPushButton("清除强制")
-        self.clear_yx_force_btn.setProperty("accent", "link")
-        self.clear_yx_force_btn.setEnabled(False)
-        self.clear_yx_force_btn.setToolTip("取消所有已勾选的强制合，交回自动控制")
+        self.clear_yx_force_btn = QPushButton("全部置分")
+        self.clear_yx_force_btn.setToolTip("把所有遥信点置为分（取消勾选）")
         yx_header.addWidget(self.clear_yx_force_btn)
         yx_sim_layout.addLayout(yx_header)
 
         yx_sim_hint = QLabel(
-            "勾选 = 强制合；取消勾选 = 自动（交回模型，不保证为分）。\n"
-            "右侧徽标显示当前实际值。"
+            "勾选为合，取消勾选为分；\n模型或遥控更新的状态会自动同步勾选。"
         )
         yx_sim_hint.setObjectName("hintLabel")
         yx_sim_hint.setWordWrap(True)
@@ -378,7 +388,7 @@ class MainWindow(QMainWindow):
         info_row.setSpacing(8)
         info_row.addWidget(self.group_info)
         info_row.addStretch(1)
-        self.modbus_format_label = QLabel("状态格式:")
+        self.modbus_format_label = self._field_label("状态格式:")
         self.modbus_format_label.setVisible(False)
         info_row.addWidget(self.modbus_format_label)
         self.modbus_word_combo = QComboBox()
@@ -395,7 +405,7 @@ class MainWindow(QMainWindow):
         info_row.addWidget(self.modbus_word_combo)
         self.format_btn = QPushButton("点格式...")
         info_row.addWidget(self.format_btn)
-        info_row.addWidget(QLabel("搜索:"))
+        info_row.addWidget(self._field_label("搜索:"))
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("名称 / 偏移 / HEX")
         self.search_edit.setFixedWidth(200)
@@ -438,11 +448,11 @@ class MainWindow(QMainWindow):
         legend = QLabel(
             '<span style="color:#D70015; font-weight:bold;">RX</span>'
             ' / '
-            '<span style="color:#007AFF; font-weight:bold;">TX</span>'
+            f'<span style="color:{BLUE_TX}; font-weight:bold;">TX</span>'
         )
         frame_header.addWidget(legend)
         frame_header.addStretch(1)
-        frame_header.addWidget(QLabel("过滤:"))
+        frame_header.addWidget(self._field_label("过滤:"))
         self.frame_filter_combo = QComboBox()
         self.frame_filter_combo.setMinimumWidth(86)
         self.frame_filter_combo.addItems(["全部", "RX", "TX"])
@@ -630,9 +640,10 @@ class MainWindow(QMainWindow):
             self.protocol_combo.blockSignals(False)
             return
 
+        # 先按旧协议模式清理遥信状态，再切换模式与清空点表，避免旧行规格混用
+        self._clear_yx_overrides()
         self.protocol_mode = mode
         is_modbus = mode == "modbus"
-        self._clear_yx_overrides()
         self.battery_model.reset()
         self._battery_last_alarms = {}
         self._battery_last_state = ""
@@ -1370,11 +1381,13 @@ class MainWindow(QMainWindow):
     def _apply_yx_overrides(
         self, group_key: tuple[int, int] | None = None
     ) -> None:
-        for key in self._yx_overrides:
+        """把用户手动点过的遥信值写回点表，避免被随后的模型快照覆盖。"""
+        for key, value in self._yx_manual.items():
             if key.startswith("mb:"):
                 reg = self._modbus_yx_points.get(key)
                 if reg is not None:
-                    reg.value = 1
+                    reg.value = int(value)
+                    reg.manual = True
                 continue
             entry = self._yx_points.get(key)
             if entry is None:
@@ -1382,7 +1395,7 @@ class MainWindow(QMainWindow):
             group, point = entry
             if group_key is not None and group.key != group_key:
                 continue
-            self._set_yx_bit(group, point, True)
+            self._set_yx_bit(group, point, value)
 
     def _set_yx_bit(self, group: Group, point: Point, value: bool) -> None:
         if point.kind != "YX" or not (0 <= point.inf < 8):
@@ -1397,152 +1410,99 @@ class MainWindow(QMainWindow):
         else:
             group.data[point.fun] = group.data[point.fun] & (~mask & 0xFF)
 
-    def _release_yx_key(self, key: str) -> None:
-        """取消强制后交回自动：模型接管的点取模型快照，其余恢复原值（默认 0）。"""
-        self._yx_overrides.pop(key, None)
-        base = self._yx_base_values.pop(key, 0)
-        snapshot = self.battery_model.snapshot()
-
+    def _set_yx_value(self, key: str, value: bool) -> bool:
+        """直接设置某个遥信点的实际值（合/分）。"""
         if key.startswith("mb:"):
             reg = self._modbus_yx_points.get(key)
             if reg is None:
-                return
-            role = MODEL_STATUS_COILS.get(reg.address)
-            value = bool(snapshot.get(role, False)) if role else bool(base)
+                return False
             reg.value = int(value)
-            reg.manual = False
-            return
-
+            return True
         entry = self._yx_points.get(key)
         if entry is None:
-            return
+            return False
         group, point = entry
-        role = role_for_point(point)
-        value = (
-            bool(snapshot[role])
-            if role is not None and role in snapshot
-            else bool(base)
-        )
         self._set_yx_bit(group, point, value)
+        return True
+
+    def _yx_value(self, key: str) -> bool | None:
+        if self.protocol_mode == "modbus" and key.startswith("mb:"):
+            reg = self._modbus_yx_points.get(key)
+            return bool(reg.value) if reg is not None else None
+        entry = self._yx_points.get(key)
+        if entry is None:
+            return None
+        group, point = entry
+        byte_value = group.data[point.fun] if point.fun < len(group.data) else 0
+        if not (0 <= point.inf < 8):
+            return False
+        return bool((byte_value >> point.inf) & 0x01)
 
     def _on_yx_override(
         self, key: str, label: str, checked: bool
     ) -> None:
-        if checked:
-            if self.protocol_mode == "modbus" and key.startswith("mb:"):
-                reg = self._modbus_yx_points.get(key)
-                if reg is None:
-                    return
-                self._yx_base_values.setdefault(key, int(bool(reg.value)))
-                self._yx_overrides[key] = True
-                reg.value = 1
-                reg.manual = False
-            else:
-                entry = self._yx_points.get(key)
-                if entry is None:
-                    return
-                group, point = entry
-                byte_value = (
-                    group.data[point.fun]
-                    if point.fun < len(group.data)
-                    else 0
-                )
-                old_value = (
-                    bool((byte_value >> point.inf) & 0x01)
-                    if 0 <= point.inf < 8
-                    else False
-                )
-                self._yx_base_values.setdefault(key, int(old_value))
-                self._yx_overrides[key] = True
-                self._set_yx_bit(group, point, True)
-            self._apply_yx_overrides()
-            self._log("SIM", f"遥信模拟: {label} 强制合")
-        else:
-            self._release_yx_key(key)
-            self._log("SIM", f"遥信模拟: {label} 取消强制，交回自动")
-
-        if self.category == "YX":
-            self._refresh_current_values()
+        """复选框=实际状态：勾选写合、取消写分，并记住用户本次选择。"""
+        self._yx_manual[key] = bool(checked)
+        if key.startswith("mb:"):
+            reg = self._modbus_yx_points.get(key)
+            if reg is not None:
+                reg.manual = True
+        self._set_yx_value(key, checked)
+        self._refresh_current_values()
         self._sync_yx_sim_widgets()
+        self._log("SIM", f"遥信模拟: {label} = {'合' if checked else '分'}")
 
     def _clear_yx_overrides(self) -> None:
-        """清除全部强制合，但保留当前遥信点映射（供后续勾选继续使用）。"""
-        for key in list(self._yx_overrides):
-            self._release_yx_key(key)
-        self._yx_overrides.clear()
-        self._yx_base_values.clear()
+        """清除手动指定（交回模型），保留当前遥信点映射不丢失。"""
+        self._yx_manual.clear()
         for reg in self._modbus_yx_points.values():
             reg.manual = False
-        for checkbox in self.yx_checkboxes.values():
-            checkbox.blockSignals(True)
-            checkbox.setChecked(False)
-            checkbox.blockSignals(False)
         self._refresh_current_values()
         self._sync_yx_sim_widgets()
 
     def _clear_yx_force(self) -> None:
-        had_forced = bool(self._yx_overrides)
-        self._clear_yx_overrides()
-        if had_forced:
-            self._log("SIM", "遥信模拟: 已清除全部强制合，交回自动控制")
+        """“全部置分”按钮：所有遥信点写分并取消勾选，清除手动指定记录。"""
+        self._yx_manual.clear()
+        for key in list(self.yx_checkboxes):
+            self._set_yx_value(key, False)
+        for reg in self._modbus_yx_points.values():
+            reg.manual = False
+        self._refresh_current_values()
+        self._sync_yx_sim_widgets()
+        self._log("SIM", "遥信模拟: 已全部置为分")
 
     def _sync_yx_sim_widgets(self) -> None:
-        """同步遥信模拟右侧实际值徽标，避免“未勾选但显示合”造成误解。"""
+        """让复选框勾选状态和右侧文字始终等于当前遥信实际值（合/分）。"""
         if not hasattr(self, "yx_state_labels"):
             return
         on_style = (
-            "color: #D70015; background-color: #FFF0F0; font-weight: bold; "
+            "color: #D70015; background-color: #FFEDEB; font-weight: bold; "
             "border-radius: 4px; padding: 1px 4px;"
         )
         off_style = (
-            "color: #6E6E73; background-color: #F2F2F7; "
+            "color: #1D1D1F; background-color: #F0F0F4; font-weight: 500; "
             "border-radius: 4px; padding: 1px 4px;"
         )
 
         for key, label in self.yx_state_labels.items():
-            forced = key in self._yx_overrides
-            if self.protocol_mode == "modbus" and key.startswith("mb:"):
-                reg = self._modbus_yx_points.get(key)
-                closed = bool(reg.value) if reg is not None else False
-            else:
-                entry = self._yx_points.get(key)
-                if entry is None:
-                    continue
-                group, point = entry
-                byte_value = (
-                    group.data[point.fun]
-                    if point.fun < len(group.data)
-                    else 0
-                )
-                closed = (
-                    bool((byte_value >> point.inf) & 0x01)
-                    if 0 <= point.inf < 8
-                    else False
-                )
+            closed = self._yx_value(key)
+            if closed is None:
+                continue
+            checkbox = self.yx_checkboxes.get(key)
+            if checkbox is not None and checkbox.isChecked() != closed:
+                checkbox.blockSignals(True)
+                checkbox.setChecked(closed)
+                checkbox.blockSignals(False)
 
-            if forced and closed:
-                text = "强制合"
-                tip = "当前值：合（已勾选强制合；取消勾选后交回自动控制）"
-            elif closed:
-                text = "自动合"
-                tip = "当前值：合（自动状态，未强制；来自电池模型或点表当前值）"
-            else:
-                text = "分"
-                tip = "当前值：分（自动状态，未强制）"
+            text = "合" if closed else "分"
             style = on_style if closed else off_style
+            tip = f"当前状态：{text}"
             if label.text() != text:
                 label.setText(text)
             if label.styleSheet() != style:
                 label.setStyleSheet(style)
             if label.toolTip() != tip:
                 label.setToolTip(tip)
-
-        if hasattr(self, "yx_forced_count_label"):
-            count = len(self._yx_overrides)
-            count_text = f"已强制 {count} 项"
-            if self.yx_forced_count_label.text() != count_text:
-                self.yx_forced_count_label.setText(count_text)
-            self.clear_yx_force_btn.setEnabled(count > 0)
 
     def _apply_configured_point_values(
         self, group_key: tuple[int, int] | None = None
@@ -1579,13 +1539,16 @@ class MainWindow(QMainWindow):
                     if end > len(group.data):
                         group.data.extend(b"\x00" * (end - len(group.data)))
                     group.data[point.fun:end] = b"\x00" * point.inf
+        self._apply_yx_overrides()
         self._refresh_current_values()
         self._sync_yx_sim_widgets()
 
     def _refresh_modbus_table_values(self) -> None:
         if self.protocol_mode != "modbus" or not self._row_specs:
+            self._sync_yx_sim_widgets()
             return
         if self.table.state() == QAbstractItemView.State.EditingState:
+            self._sync_yx_sim_widgets()
             return
         self._updating = True
         self.table.blockSignals(True)
@@ -1616,14 +1579,17 @@ class MainWindow(QMainWindow):
         finally:
             self.table.blockSignals(False)
             self._updating = False
+            self._sync_yx_sim_widgets()
 
     def _refresh_current_values(self) -> None:
         if self.protocol_mode == "modbus":
             self._refresh_modbus_table_values()
             return
         if not self._row_specs:
+            self._sync_yx_sim_widgets()
             return
         if self.table.state() == QAbstractItemView.State.EditingState:
+            self._sync_yx_sim_widgets()
             return
 
         self._updating = True
@@ -1632,6 +1598,8 @@ class MainWindow(QMainWindow):
             for row, spec in enumerate(self._row_specs):
                 if row >= self.table.rowCount():
                     break
+                if spec[0] not in ("point", "ext") or len(spec) < 3:
+                    continue
                 group = spec[1]
                 if group.kind in ("FIX", "RAW") and not group.read_seen:
                     for column in (4, 5, 6, 7):
@@ -1698,6 +1666,7 @@ class MainWindow(QMainWindow):
         finally:
             self.table.blockSignals(False)
             self._updating = False
+            self._sync_yx_sim_widgets()
 
     def _update_sim_status(self) -> None:
         if not hasattr(self, "sim_status_label"):
@@ -1756,13 +1725,12 @@ class MainWindow(QMainWindow):
         self._refresh_xml_name_label()
 
     def _reset_yx_state_for_switch(self) -> None:
-        """切换 XML / 协议前清空遥信残留：先复位模型，再释放强制并清空点表映射。"""
+        """切换 XML / 协议前清空遥信残留：释放手动指定并复位电池模型。"""
         self._clear_yx_overrides()
         self.battery_model.reset()
         self._battery_last_alarms = {}
         self._battery_last_state = ""
-        self._yx_overrides.clear()
-        self._yx_base_values.clear()
+        self._yx_manual.clear()
 
     def _load_xml_path(self, path: str) -> None:
         if self.protocol_mode == "modbus":
@@ -1985,7 +1953,7 @@ class MainWindow(QMainWindow):
 
         badge = QLabel("分")
         badge.setObjectName("yxStateBadge")
-        badge.setFixedWidth(54)
+        badge.setFixedWidth(40)
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         row_layout.addWidget(badge, 0)
 
@@ -2005,8 +1973,7 @@ class MainWindow(QMainWindow):
         self.yx_checkboxes.clear()
         self.yx_state_labels.clear()
         self._yx_points.clear()
-        self._yx_overrides.clear()
-        self._yx_base_values.clear()
+        self._yx_manual.clear()
         self._modbus_yx_points.clear()
 
         if self.protocol_mode == "modbus":
@@ -2016,7 +1983,7 @@ class MainWindow(QMainWindow):
                 label = f"[0x{reg.address:04X}] {reg.name or '(未命名)'}"
                 tooltip = (
                     f"{label} | Modbus 线圈 0x{reg.address:04X}\n"
-                    "勾选 = 强制合；取消勾选 = 自动（不保证为分）"
+                    "勾选 = 合；取消勾选 = 分"
                 )
                 self._add_yx_sim_row(
                     key, label, tooltip, self._on_yx_override
@@ -2038,7 +2005,7 @@ class MainWindow(QMainWindow):
                 label = f"[0x{group.fun_type:04X}] {point.name or '(未命名)'}"
                 tooltip = (
                     f"{label} | 字节 {point.fun} 位 {point.inf}\n"
-                    "勾选 = 强制合；取消勾选 = 自动（不保证为分）"
+                    "勾选 = 合；取消勾选 = 分"
                 )
                 self._add_yx_sim_row(
                     key, label, tooltip, self._on_yx_override
@@ -2970,7 +2937,7 @@ class MainWindow(QMainWindow):
             self._append_frame_line(record)
 
     def _append_frame_line(self, record: dict) -> None:
-        color = RED if record["tag"] == "RX" else "#007AFF"
+        color = RED if record["tag"] == "RX" else BLUE_TX
         cursor = self.frame_view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         char_format = QTextCharFormat()
