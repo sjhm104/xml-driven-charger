@@ -1,0 +1,153 @@
+# 充电机模拟器：开发代理约定
+
+## 1. 项目定位
+
+- 工作区：`E:\充电机\模拟工具`
+- 目标：没有真实充电机时，用电脑 USB-RS485 模拟充电机，与 DTU 联调。
+- 技术栈：Python 3.14.7 + PySide6 6.12.0 + `PySide6.QtSerialPort`。
+- 支持协议：EB90 通用充电机规约、Modbus-RTU（上海 2024 版）。
+- 一个串口、一台从站设备；不做多设备、多地址、Modbus TCP。
+- 用户使用中文交流；修改后必须实际跑测试，不要只做静态说明。
+
+## 2. 常用命令
+
+```bat
+:: 源码运行
+.venv\Scripts\python.exe -m app.main
+
+:: 自测
+.venv\Scripts\python.exe selftest.py
+
+:: 打包
+build_exe.bat
+```
+
+打包输出：`dist\ChargerSim\ChargerSim.exe`。
+
+## 3. 硬性约束（用户明确要求）
+
+- **绝对不要修改用户的装置类型表 XML**，只改工具程序。
+- **不要自动安装 SDK/工具/改环境**；环境安装只给教程，由用户自己执行。
+- **启动时不自动加载上一次 XML**，必须手动点“加载 XML...”。
+- “加载 XML...”要记住上次选择 XML 的文件夹（`xml_dir`）。
+- **未加载 XML 时不能打开串口**，点击要提示并拒绝。
+- 串口是 **电脑 USB-RS485 的 COM 口**，必须手动打开。
+- EB90 地址固定为 1，不显示地址选择；Modbus 模式地址默认 `0x15`，允许在顶部修改，写 `0x5001` 也会修改。
+- 报文监视只保留 `RX / TX`，RX 红色、TX 蓝色；去掉 ERR/ECHO。
+- 报文导出只做 TXT / Markdown，不要 CSV。
+- 去掉高级工具栏、故障注入、模板编辑、录制响应等入口。
+- 去掉 XML 检查按钮和弹窗；XML 告警只显示在左侧标签/运行日志。
+- 不要 `data/templates.json`，不要依赖实物抓包；默认值来自协议规格书。
+- 只写定值 `DataReference="W"` **不支持**：加载 XML 时忽略并记录提示；不要显示在点表/参数页。
+- 遥信表只读；遥信模拟复选框只表示“强制合”，取消勾选表示“自动交给模型”，不代表“分”。
+- 遥控是命令，不是开关状态；遥控表显示最后结果/最后时间，不显示分/合。
+- 电池模型默认运行，不要启动/停止/重置/活化按钮。
+- 电池模型只在 DTU 轮询查询对应组时才写点表；后台 tick 不直接改点值。
+- 左侧分类固定为 **遥测 / 遥信 / 遥控 / 定值**，不要在 UI 里另起一套分类。
+- 不要显示“读写/Access”列或提示；读写权限只在内部执行。
+- 合位必须红色加粗显示。
+- Modbus 参数按钮要和 EB90 一样可用（打开参数表）；不要删除。
+
+## 4. 当前架构
+
+| 文件 | 作用 |
+|---|---|
+| `app/main.py` | 入口 |
+| `app/main_window.py` | 主窗口、串口、报文监视、电池模型、协议分流 |
+| `app/device_model.py` | EB90 XML 点表模型、访问属性、跳过只写定值 |
+| `app/protocol_engine.py` | EB90 应答引擎（0x01/0x02/0x1A/0x1B/0x83/0x03） |
+| `app/protocol_defaults.py` | 按型号的协议出厂默认值 |
+| `app/battery_model.py` | SOC/电压/告警模型、快照写点 |
+| `app/battery_config_dialog.py` | EB90 电池/点值参数对话框 |
+| `app/modbus_codec.py` | Modbus-RTU 帧与 CRC16 |
+| `app/modbus_model.py` | Modbus 寄存器模型、上海 XML 解析、状态快照映射 |
+| `app/modbus_engine.py` | Modbus 01/03/05/06/0F/10 应答、异常、地址变更 |
+| `app/modbus_config_dialog.py` | Modbus 参数表对话框 |
+| `app/xml_validator.py` | EB90 XML 点表校验（仅日志/左侧告警） |
+| `app/point_format*.py` | 点格式 sidecar |
+| `app/preset_store.py` | 预设 |
+| `app/paths.py` | 源码/打包资源路径 |
+
+### 数据流
+
+- EB90：`QSerialPort` 字节 → `FrameCodec.extract()` → `MainWindow._handle_frame()` → `ProtocolEngine` → `_send_response()`。
+- Modbus：`QSerialPort` 字节 → `ModbusCodec.extract()` → `_handle_modbus_frame()` → `ModbusEngine` → `_send_response()`。
+- 每个 EB90 组的 `bytearray` 是唯一数据源；XML 点只是类型化视图。
+- Modbus 使用独立的 `ModbusModel`，寄存器按 **地址** 存储；不要把 EB90 的 `GroupNo/EntryNo/FUN/INF` 语义套到 Modbus XML。
+
+## 5. EB90 约定
+
+- 帧：`EB 90 | 长度 | 地址 | 功能码 | 子类型 | 数据区 | 8 位累加和`。
+- 功能码：
+  - `0x01` 查询 → `0x81`
+  - `0x02` 控制 → `0x82`，结果 1 字节（`0x01` 成功 / `0x81` 失败）
+  - `0x1A` 写定值 → `0x1A`，只回显本次写入的数据区
+  - `0x1B` 读定值 → `0x1B`，只返回可读点，按 XML 实际点表长度，不额外补字段
+  - `0x1A/0x0C` 恢复出厂 → 1 字节结果
+- `DataReference`：
+  - `R/RO/READ` 只读，参与 `0x1B` 读
+  - `RW`/空/未知 读写
+  - `W` 只写定值已取消支持；`DeviceModel.load_xml()` 直接跳过，记录到 `skipped_write_only`
+- `0x1B01` 当前 WTJND XML 只有 3 个定值点时返回 6 字节；不要人为补“电池剩余容量”字段。XML 真有第 4 行时才按 8 字节返回。
+- `protocol_defaults.py` 的型号默认值来自规格书，不来自实物抓包。
+
+## 6. Modbus-RTU（上海版）
+
+- 串口：9600、8N1、无校验。
+- 默认从站地址 `0x15`；广播地址兼容 `0x00` / `0xF0`，广播写执行但不回复。
+- 支持功能码：`01`、`03`、`05`、`06`，兼容 `0F`、`10`。
+- 写 `0x5001` 改变从站地址，应答使用新地址。
+- 寄存器区及分类：
+  - `0x0001–0x0020` 状态线圈 → 遥信
+  - `0x2001–0x200B` 运行参数 → 遥测
+  - `0x4001–0x400A` 历史记录 → 遥测
+  - `0x5001–0x5009` 配置参数 → 定值
+  - `0x6001–0x6007` 命令线圈 → 遥控
+- XML：`D30I-CQ1000WT24P48P220MD.xml`（上海版）。
+- 解析规则：
+  - `MeasureDefine.GroupNo` → 保持寄存器地址；`Factor` 为系数
+  - `SignalDefine.GroupNo + EntryNo` → 线圈地址
+  - `ControlDefine.IEDDot` → 命令线圈地址
+  - `FixValDefine/SetPointDefine.IEDDot` → 配置寄存器地址
+- 默认配置：地址 `0x15`、容量 12Ah、活化截止 23.00V、容量衰减报警 0%、内阻告警 100.00mΩ、自动活化 180 天、均充 30 天、切换 20 天。
+- FC01 状态格式支持两种，UI 必须用容易理解的描述：
+  - `16位字（每16位合成一个字，高字节在前）`（默认，匹配上海版规格书示例）
+  - `标准线圈位（按位打包，低位在前）`
+- Modbus 模式电池 profile 为 24V：浮充 27.0V、均充 28.5V、放空 21.0V、欠压 22.5V、截止 23.0V。
+- 遥测/遥信由电池模型驱动；表格手动改值后 `manual=True`，模型刷新跳过；“恢复模型值”清除手动覆盖。
+- 配置写入 `0x5002/0x5003/0x5004` 同步电池容量/截止/报警容量；命令 `0x6001/0x6002/0x6003` 同步活化启动/停止。
+- 当前工作区中 `ModbusModel.reset_defaults()` 不再默认把线圈 `0x0001` 置 1（避免默认出现“合”）；先看 `git diff` 确认是否有未提交状态。
+
+## 7. 界面约定
+
+- 顶部第二行：协议选择（EB90 / Modbus RTU）、Modbus 地址、XML 文件名、加载 XML、自动应答。
+- 左侧：遥测/遥信/遥控/定值 四类（Modbus 也使用同一界面，不另起分类）；XML 摘要、告警、遥信模拟、电池模型。
+- 右侧：EB90 风格表格；Modbus 的遥测/定值同样使用 9 列 `组/名称/偏移/长度/原始值(HEX)/原始值/系数/工程值/说明`，遥信/遥控按各自列显示。
+- Modbus 表格不显示“读写”列；EB90 的 `Access=` 说明也已移除。
+- 搜索、点格式（仅 EB90）、XML 告警。
+- 底部：报文监视（纯 HEX）+ 运行日志。
+- 电池参数：EB90 打开 `BatteryConfigDialog`；Modbus 打开 `ModbusConfigDialog`（30 项遥测/定值，可手动覆盖）。
+- 不要恢复已删除的 `modbus_panel.py` 独立面板；当前界面已统一到 EB90 风格。
+
+## 8. 打包与仓库
+
+- `build_exe.bat` 必须保持 **GBK（cp936）+ CRLF**，不要把中文脚本存成 UTF-8/LF；`.gitattributes` 已约定 `*.bat text eol=crlf`。
+- 打包脚本不再复制 `templates.json`；`data` 目录由程序启动时自动创建。
+- 修改后至少运行：
+
+```bat
+.venv\Scripts\python.exe selftest.py
+```
+
+- 现有测试覆盖 EB90、DataReference、只写定值忽略、Modbus 上海版、CRC/异常、电池映射。
+- Git 仓库：`https://github.com/sjhm104/xml-driven-charger.git`，默认 `main`。
+- 未经用户要求，不要自行 commit/push，也不要代传 GitHub Release 附件。
+- GitHub 443 不稳定；需要时可用 `git -c http.curloptResolve=github.com:443:140.82.114.3 ...`。
+
+## 9. 快速排查
+
+- 定值一直 `--`：没收到 `0x1B` 读请求。
+- 遥信没勾选但显示“合”：复选框取消=自动，不代表“分”；模型状态或电池参数/命令可能为真。
+- Modbus 全部 `SKIP 地址不匹配`：检查顶部 Modbus 地址（默认 `0x15`）与 DTU 主站请求地址是否一致。
+- Modbus 状态字序不一致：切换“状态格式”中的 `16位字` / `标准线圈位`。
+- 串口无报文：确认 COM 口是 USB-RS485、A/B、GND、手动打开串口、XML 已加载。

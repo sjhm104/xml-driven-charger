@@ -264,10 +264,6 @@ class ModbusModel:
             reg.manual = False
             reg.last_result = None
             reg.last_time = ""
-        # 默认电池组 1 工作、电池组 2 备用
-        group1 = self.coils.get(0x0001)
-        if group1 is not None:
-            group1.value = 1
         self.address = 0x15
 
     def counts(self) -> dict[str, int]:
