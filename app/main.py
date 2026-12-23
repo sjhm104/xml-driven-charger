@@ -18,7 +18,6 @@ from app.ui_style import apply_macos_theme
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("ChargerSim")
-    app.setApplicationDisplayName("充电机模拟器")
     app.setOrganizationName("ChargerSim")
     apply_macos_theme(app)
 
