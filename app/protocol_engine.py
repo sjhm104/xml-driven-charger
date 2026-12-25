@@ -55,16 +55,33 @@ class ProtocolEngine:
                 self.last_note = f"未定义定值组 0x1B/{subtype:02X}，原样回显"
                 return FrameCodec.build(addr, 0x1A, subtype, frame.data)
 
-            write_len = group.write_length()
-            for index, value in enumerate(frame.data[:write_len]):
-                if index < len(group.data):
-                    group.data[index] = value
-                else:
-                    group.data.append(value)
+            # 按 FUN 偏移逐点写入，只写 can_write 的定值点；
+            # 只读(R)点、被跳过的只写(W)点空洞不会被越权覆盖。
+            for point in group.points:
+                if (
+                    point.kind != "FIX"
+                    or not point.can_write
+                    or point.inf <= 0
+                ):
+                    continue
+                start = point.fun
+                end = start + point.inf
+                if start < 0 or end > len(frame.data):
+                    continue
+                if end > len(group.data):
+                    group.data.extend(b"\x00" * (end - len(group.data)))
+                group.data[start:end] = frame.data[start:end]
+
+            # 回显与请求等长的组内实际数据区：只读字节回显真实值，
+            # 与下一次 0x1B 读回的值保持一致。
+            echo_len = len(frame.data)
+            echo_data = bytes(group.data[:echo_len])
+            if len(echo_data) < echo_len:
+                echo_data += b"\x00" * (echo_len - len(echo_data))
             self.last_note = (
-                f"写入定值 0x1B/{subtype:02X}，回显 {len(frame.data)} 字节"
+                f"写入定值 0x1B/{subtype:02X}，回显 {len(echo_data)} 字节"
             )
-            return FrameCodec.build(addr, 0x1A, subtype, frame.data)
+            return FrameCodec.build(addr, 0x1A, subtype, echo_data)
 
         if func == 0x1B:
             group = self.device.find(0x1B, subtype)

@@ -330,8 +330,26 @@ def apply_snapshot(
     return updated, notes
 
 
-def load_battery_config(path: str | Path) -> BatteryConfig:
-    """只读取点值配置；旧的模型参数不再使用。"""
+def _extract_point_values(raw: object) -> dict[str, float]:
+    if not isinstance(raw, dict):
+        return {}
+    point_values: dict[str, float] = {}
+    for key, value in raw.items():
+        try:
+            point_values[str(key)] = float(value)
+        except (TypeError, ValueError):
+            continue
+    return point_values
+
+
+def load_battery_config(
+    path: str | Path, xml_stem: str | None = None
+) -> BatteryConfig:
+    """按 XML 型号读取点值配置，避免不同型号共用一套坐标值互相串表。
+
+    新格式：{"version": 2, "profiles": {xml_stem: {"point_values": {...}}}}。
+    xml_stem=None 时兼容读取旧版无型号单节格式（仅供测试/旧调用）。
+    """
     path = Path(path)
     if not path.exists():
         return BatteryConfig()
@@ -342,27 +360,54 @@ def load_battery_config(path: str | Path) -> BatteryConfig:
     if not isinstance(obj, dict):
         return BatteryConfig()
 
-    raw_values = obj.get("point_values")
-    if not isinstance(raw_values, dict):
+    profiles = obj.get("profiles")
+    if isinstance(profiles, dict):
+        section = profiles.get(xml_stem or "")
+        if isinstance(section, dict):
+            return BatteryConfig(
+                point_values=_extract_point_values(
+                    section.get("point_values")
+                )
+            )
         return BatteryConfig()
-    point_values: dict[str, float] = {}
-    for key, value in raw_values.items():
-        try:
-            point_values[str(key)] = float(value)
-        except (TypeError, ValueError):
-            continue
-    return BatteryConfig(point_values=point_values)
+
+    if xml_stem is None:
+        return BatteryConfig(
+            point_values=_extract_point_values(obj.get("point_values"))
+        )
+    # 有型号加载时不套用来源不明的旧版全局点值，防止跨型号污染
+    return BatteryConfig()
 
 
-def save_battery_config(path: str | Path, config: BatteryConfig) -> None:
+def save_battery_config(
+    path: str | Path,
+    config: BatteryConfig,
+    xml_stem: str | None = None,
+) -> None:
+    """保存点值配置；按 xml_stem 分节写入时保留其它型号已有的分节。"""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+
+    if xml_stem is None:
+        payload = {"point_values": config.point_values}
+    else:
+        profiles: dict = {}
+        if path.exists():
+            try:
+                old = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(old, dict) and isinstance(
+                    old.get("profiles"), dict
+                ):
+                    profiles = dict(old["profiles"])
+            except (OSError, json.JSONDecodeError):
+                profiles = {}
+        if config.point_values:
+            profiles[xml_stem] = {"point_values": config.point_values}
+        else:
+            profiles.pop(xml_stem, None)
+        payload = {"version": 2, "profiles": profiles}
+
     path.write_text(
-        json.dumps(
-            {"point_values": config.point_values},
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n",
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )

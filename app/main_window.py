@@ -70,6 +70,7 @@ from app.modbus_codec import ModbusCodec, ModbusFrame
 from app.modbus_engine import ModbusEngine
 from app.modbus_model import ModbusModel, apply_modbus_snapshot
 from app.modbus_config_dialog import ModbusConfigDialog
+from app.yx_sim import YxSimController
 from app.ui_style import (
     BLUE_TX,
     RED,
@@ -82,6 +83,8 @@ from app.ui_style import (
 from app.xml_validator import validate_device
 
 CATEGORY_ORDER = ["YC", "YX", "YK", "FIX"]
+RX_IDLE_TIMEOUT_MS = 60  # 串口残帧空闲超时：超过该时间未收齐即丢弃，避免伪头卡队
+RX_BUFFER_MAX_BYTES = 8192
 
 
 class MainWindow(QMainWindow):
@@ -111,9 +114,8 @@ class MainWindow(QMainWindow):
         self._frame_records: list[dict] = []
 
         self.battery_config_path = self.data_dir / "battery_config.json"
-        self.battery_model = BatteryModel(
-            load_battery_config(self.battery_config_path)
-        )
+        # 启动未加载 XML，不预载任何型号的点值覆盖，加载 XML 时按型号读取
+        self.battery_model = BatteryModel()
         self.battery_timer = QTimer(self)
         self.battery_timer.setInterval(1000)
         self.battery_timer.timeout.connect(self._on_battery_tick)
@@ -131,18 +133,22 @@ class MainWindow(QMainWindow):
         self._port_scan_timer.setInterval(2000)
         self._port_scan_timer.timeout.connect(self._scan_ports)
         self._rx_buffer = bytearray()
+        self._last_rx_ms = 0
+        self._rx_timeout_timer = QTimer(self)
+        self._rx_timeout_timer.setInterval(30)
+        self._rx_timeout_timer.timeout.connect(self._check_rx_timeout)
         self._last_tx = b""
         self._last_tx_ms = 0
         self._updating = False
-        self._current_group: Group | None = None
         self.category = "YC"
         self._row_specs: list[tuple] = []
         self.yx_checkboxes: dict[str, QCheckBox] = {}
         self.yx_state_labels: dict[str, QLabel] = {}
-        self._yx_points: dict[str, tuple[Group, Point]] = {}
-        # 用户手动指定过的遥信值（True=合 / False=分）；未指定的点跟随模型/点表
-        self._yx_manual: dict[str, bool] = {}
-        self._modbus_yx_points: dict[str, object] = {}
+        # 遥信手动指定状态由独立控制器管理；保留字典引用兼容原有访问
+        self.yx_sim = YxSimController()
+        self._yx_points = self.yx_sim.eb90_points
+        self._yx_manual = self.yx_sim.manual
+        self._modbus_yx_points = self.yx_sim.mb_points
         self._xml_full_name = "未加载 XML"
         self._category_icons = category_icons()
         self._rx_count = 0
@@ -156,6 +162,7 @@ class MainWindow(QMainWindow):
         self._load_settings()
         self._set_port_open(False)
         self._port_scan_timer.start()
+        self._rx_timeout_timer.start()
         self._update_counts()
         self._log("INFO", "工具启动")
         self.battery_timer.start()
@@ -483,7 +490,7 @@ class MainWindow(QMainWindow):
         event_layout.setSpacing(6)
         event_header = QHBoxLayout()
         event_header.setSpacing(8)
-        event_tip = QLabel("INFO / WARN / FAULT / REC / SKIP")
+        event_tip = QLabel("INFO / WARN / ERR / SIM / MODEL / SKIP")
         event_tip.setObjectName("secondaryLabel")
         event_header.addWidget(event_tip)
         event_header.addStretch(1)
@@ -544,7 +551,6 @@ class MainWindow(QMainWindow):
         self.pause_cb.toggled.connect(self._update_status)
         self.reconnect_cb.toggled.connect(self._on_reconnect_toggled)
         self.category_list.currentItemChanged.connect(self._on_category_selected)
-        self.table.currentCellChanged.connect(self._on_table_row_changed)
         self.table.itemChanged.connect(self._on_item_changed)
         self.search_edit.textChanged.connect(self._apply_point_filter)
         self.format_btn.clicked.connect(self._edit_point_format)
@@ -648,6 +654,7 @@ class MainWindow(QMainWindow):
         self._battery_last_alarms = {}
         self._battery_last_state = ""
         self._rx_buffer.clear()
+        self._last_rx_ms = 0
         self._last_tx = b""
         self._last_tx_ms = 0
         self.device.clear()
@@ -691,9 +698,8 @@ class MainWindow(QMainWindow):
             self._apply_modbus_battery_profile()
             self._log("INFO", "协议切换为 Modbus RTU，请加载上海版 XML")
         else:
-            self.battery_model.config = load_battery_config(
-                self.battery_config_path
-            )
+            self.battery_model.config.point_values = {}
+            self._reset_model_protocol_settings()
             self.battery_model.reset()
             self._log("INFO", "协议切换为 EB90，请加载 EB90 XML")
         self._sync_yx_sim_widgets()
@@ -845,6 +851,8 @@ class MainWindow(QMainWindow):
         self.port.setFlowControl(QSerialPort.FlowControl.NoFlowControl)
 
         if self.port.open(QIODevice.OpenModeFlag.ReadWrite):
+            self._rx_buffer.clear()
+            self._last_rx_ms = 0
             self._want_open = True
             self._desired_port = str(name)
             self._reconnect_timer.stop()
@@ -936,17 +944,42 @@ class MainWindow(QMainWindow):
             else:
                 self._want_open = False
 
+    def _check_rx_timeout(self, now_ms: int | None = None) -> bool:
+        """丢弃空闲超时仍未收齐的串口残帧（含伪长帧头），返回是否清理了缓冲。"""
+        if not self._rx_buffer:
+            return False
+        if now_ms is None:
+            now_ms = QDateTime.currentMSecsSinceEpoch()
+        if self._last_rx_ms and now_ms - self._last_rx_ms >= RX_IDLE_TIMEOUT_MS:
+            dropped = len(self._rx_buffer)
+            self._rx_buffer.clear()
+            self._log(
+                "WARN",
+                f"串口残帧超过 {RX_IDLE_TIMEOUT_MS}ms 未收齐，已丢弃 {dropped} 字节",
+            )
+            return True
+        return False
+
     def _on_ready_read(self) -> None:
         data = bytes(self.port.readAll())
         if not data:
             return
+        now_ms = QDateTime.currentMSecsSinceEpoch()
+        # 距上一批字节过久说明之前的残帧已断，先把旧残片清掉再拼新数据
+        self._check_rx_timeout(now_ms)
+        self._last_rx_ms = now_ms
         self._rx_buffer.extend(data)
+        if len(self._rx_buffer) > RX_BUFFER_MAX_BYTES:
+            extra = len(self._rx_buffer) - RX_BUFFER_MAX_BYTES
+            del self._rx_buffer[:extra]
+            self._log("WARN", f"串口缓冲超限，丢弃最早 {extra} 字节")
+
         if self.protocol_mode == "modbus":
             # 有些 USB-RS485 适配器会把刚发出的帧回显回来；
             # Modbus 应答长度不固定，必须在分帧前按完整 TX 帧剔除。
             if (
                 self._last_tx
-                and QDateTime.currentMSecsSinceEpoch() - self._last_tx_ms < 500
+                and now_ms - self._last_tx_ms < 500
                 and self._rx_buffer.startswith(self._last_tx)
             ):
                 del self._rx_buffer[: len(self._last_tx)]
@@ -1231,7 +1264,12 @@ class MainWindow(QMainWindow):
         self._reset_model_protocol_settings()
         self._sync_model_from_point_values(new_values)
         try:
-            save_battery_config(self.battery_config_path, dialog.result_config)
+            if self._xml_stem:
+                save_battery_config(
+                    self.battery_config_path,
+                    dialog.result_config,
+                    self._xml_stem,
+                )
         except OSError as exc:
             self._log("ERR", f"保存电池参数失败: {exc}")
 
@@ -1382,91 +1420,36 @@ class MainWindow(QMainWindow):
         self, group_key: tuple[int, int] | None = None
     ) -> None:
         """把用户手动点过的遥信值写回点表，避免被随后的模型快照覆盖。"""
-        for key, value in self._yx_manual.items():
-            if key.startswith("mb:"):
-                reg = self._modbus_yx_points.get(key)
-                if reg is not None:
-                    reg.value = int(value)
-                    reg.manual = True
-                continue
-            entry = self._yx_points.get(key)
-            if entry is None:
-                continue
-            group, point = entry
-            if group_key is not None and group.key != group_key:
-                continue
-            self._set_yx_bit(group, point, value)
+        self.yx_sim.apply_manual(group_key)
 
     def _set_yx_bit(self, group: Group, point: Point, value: bool) -> None:
-        if point.kind != "YX" or not (0 <= point.inf < 8):
-            return
-        if point.fun >= len(group.data):
-            group.data.extend(
-                b"\x00" * (point.fun + 1 - len(group.data))
-            )
-        mask = 1 << point.inf
-        if value:
-            group.data[point.fun] = group.data[point.fun] | mask
-        else:
-            group.data[point.fun] = group.data[point.fun] & (~mask & 0xFF)
+        self.yx_sim.set_bit(group, point, value)
 
     def _set_yx_value(self, key: str, value: bool) -> bool:
         """直接设置某个遥信点的实际值（合/分）。"""
-        if key.startswith("mb:"):
-            reg = self._modbus_yx_points.get(key)
-            if reg is None:
-                return False
-            reg.value = int(value)
-            return True
-        entry = self._yx_points.get(key)
-        if entry is None:
-            return False
-        group, point = entry
-        self._set_yx_bit(group, point, value)
-        return True
+        return self.yx_sim.set_value(key, value)
 
     def _yx_value(self, key: str) -> bool | None:
-        if self.protocol_mode == "modbus" and key.startswith("mb:"):
-            reg = self._modbus_yx_points.get(key)
-            return bool(reg.value) if reg is not None else None
-        entry = self._yx_points.get(key)
-        if entry is None:
-            return None
-        group, point = entry
-        byte_value = group.data[point.fun] if point.fun < len(group.data) else 0
-        if not (0 <= point.inf < 8):
-            return False
-        return bool((byte_value >> point.inf) & 0x01)
+        return self.yx_sim.value_of(key)
 
     def _on_yx_override(
         self, key: str, label: str, checked: bool
     ) -> None:
         """复选框=实际状态：勾选写合、取消写分，并记住用户本次选择。"""
-        self._yx_manual[key] = bool(checked)
-        if key.startswith("mb:"):
-            reg = self._modbus_yx_points.get(key)
-            if reg is not None:
-                reg.manual = True
-        self._set_yx_value(key, checked)
+        self.yx_sim.set_user(key, checked)
         self._refresh_current_values()
         self._sync_yx_sim_widgets()
         self._log("SIM", f"遥信模拟: {label} = {'合' if checked else '分'}")
 
     def _clear_yx_overrides(self) -> None:
         """清除手动指定（交回模型），保留当前遥信点映射不丢失。"""
-        self._yx_manual.clear()
-        for reg in self._modbus_yx_points.values():
-            reg.manual = False
+        self.yx_sim.clear_manual()
         self._refresh_current_values()
         self._sync_yx_sim_widgets()
 
     def _clear_yx_force(self) -> None:
         """“全部置分”按钮：所有遥信点写分并取消勾选，清除手动指定记录。"""
-        self._yx_manual.clear()
-        for key in list(self.yx_checkboxes):
-            self._set_yx_value(key, False)
-        for reg in self._modbus_yx_points.values():
-            reg.manual = False
+        self.yx_sim.all_off()
         self._refresh_current_values()
         self._sync_yx_sim_widgets()
         self._log("SIM", "遥信模拟: 已全部置为分")
@@ -1598,7 +1581,7 @@ class MainWindow(QMainWindow):
             for row, spec in enumerate(self._row_specs):
                 if row >= self.table.rowCount():
                     break
-                if spec[0] not in ("point", "ext") or len(spec) < 3:
+                if spec[0] != "point" or len(spec) < 3:
                     continue
                 group = spec[1]
                 if group.kind in ("FIX", "RAW") and not group.read_seen:
@@ -1606,17 +1589,6 @@ class MainWindow(QMainWindow):
                         cell = self.table.item(row, column)
                         if cell is not None:
                             cell.setText("--")
-                    continue
-                if spec[0] == "ext":
-                    start, length = spec[2]
-                    raw = self._read_range(group, start, length)
-                    show_decimal = 0 < length <= 4
-                    raw_dec = str(raw) if show_decimal else "-"
-                    self.table.item(row, 4).setText(
-                        format_hex(group.data[start : start + length])
-                    )
-                    self.table.item(row, 5).setText(raw_dec)
-                    self.table.item(row, 7).setText(raw_dec)
                     continue
 
                 point = spec[2]
@@ -1744,6 +1716,13 @@ class MainWindow(QMainWindow):
             self._protocol_defaults = defaults_for_xml(self._xml_stem)
             self._formats = load_formats(self.formats_path, self._xml_stem)
             self._reset_model_protocol_settings()
+            # 只加载当前 XML 型号自己的点值覆盖，不沿用上一张表的值
+            profile_cfg = load_battery_config(
+                self.battery_config_path, self._xml_stem
+            )
+            self.battery_model.config.point_values = dict(
+                profile_cfg.point_values
+            )
             self._sync_model_from_point_values(
                 self.battery_model.config.point_values
             )
@@ -2050,23 +2029,7 @@ class MainWindow(QMainWindow):
         if kind not in CATEGORY_ORDER:
             return
         self.category = kind
-        self._current_group = None
         self._populate_category(kind)
-
-    def _on_table_row_changed(
-        self,
-        current_row: int,
-        _current_column: int,
-        _previous_row: int,
-        _previous_column: int,
-    ) -> None:
-        if 0 <= current_row < len(self._row_specs):
-            spec = self._row_specs[current_row]
-            self._current_group = (
-                None if str(spec[0]).startswith("mb") else spec[1]
-            )
-        else:
-            self._current_group = None
 
     def _collect_category_rows(self, kind: str) -> list[tuple]:
         rows: list[tuple] = []
@@ -2362,14 +2325,9 @@ class MainWindow(QMainWindow):
                 self.table.setSpan(0, 0, 1, len(headers))
             for row, spec in enumerate(rows):
                 self._row_specs.append(spec)
-                if spec[0] == "ext":
-                    group = spec[1]
-                    start, length = spec[2]
-                    self._populate_extension_row(group, row, start, length)
-                else:
-                    group = spec[1]
-                    point = spec[2]
-                    self._populate_numeric_point_row(group, row, point)
+                group = spec[1]
+                point = spec[2]
+                self._populate_numeric_point_row(group, row, point)
 
         self.table.blockSignals(False)
         self._apply_point_filter()
@@ -2446,50 +2404,6 @@ class MainWindow(QMainWindow):
             row, 7, self._make_item(engineering, editable=show_decimal)
         )
         self.table.setItem(row, 8, self._make_item(" | ".join(note_parts)))
-
-    def _populate_extension_row(
-        self, group: Group, row: int, start: int, length: int
-    ) -> None:
-        name = "原始数据" if not group.points else "扩展字段"
-        if group.kind in ("FIX", "RAW") and not group.read_seen:
-            self.table.setItem(
-                row, 0, self._make_item(f"0x{group.fun_type:04X}")
-            )
-            self.table.setItem(
-                row,
-                1,
-                self._make_item(f"{name} [{start}..{start + length - 1}]"),
-            )
-            self.table.setItem(row, 2, self._make_item(str(start)))
-            self.table.setItem(row, 3, self._make_item(str(length)))
-            for column in (4, 5, 6, 7):
-                self.table.setItem(row, column, self._make_item("--"))
-            self.table.setItem(
-                row, 8, self._make_item("未读取（等待 0x1B 请求）")
-            )
-            return
-
-        raw = self._read_range(group, start, length)
-        raw_hex = format_hex(group.data[start : start + length])
-        show_decimal = 0 < length <= 4
-        raw_dec = str(raw) if show_decimal else "-"
-        self.table.setItem(
-            row, 0, self._make_item(f"0x{group.fun_type:04X}")
-        )
-        self.table.setItem(
-            row,
-            1,
-            self._make_item(f"{name} [{start}..{start + length - 1}]"),
-        )
-        self.table.setItem(row, 2, self._make_item(str(start)))
-        self.table.setItem(row, 3, self._make_item(str(length)))
-        self.table.setItem(row, 4, self._make_item(raw_hex, editable=True))
-        self.table.setItem(
-            row, 5, self._make_item(raw_dec, editable=show_decimal)
-        )
-        self.table.setItem(row, 6, self._make_item("1"))
-        self.table.setItem(row, 7, self._make_item(raw_dec))
-        self.table.setItem(row, 8, self._make_item("未映射字节，直接改原始值"))
 
     # ----------------------------------------------------------- value edits
 
@@ -2685,39 +2599,7 @@ class MainWindow(QMainWindow):
         if group.kind in ("FIX", "RAW") and not group.read_seen:
             return
 
-        if spec[0] == "point" and spec[2].kind == "YK":
-            return
-
-        if spec[0] == "ext":
-            start, length = spec[2]
-            if column == 4:
-                try:
-                    data = parse_hex(item.text())
-                except ValueError:
-                    self._log("ERR", f"HEX 格式错误: {item.text()}")
-                    self._refresh_extension_row(group, row, start, length)
-                    return
-                if len(data) != length:
-                    self._log("ERR", f"扩展字段长度应为 {length} 字节")
-                    self._refresh_extension_row(group, row, start, length)
-                    return
-                raw = int.from_bytes(data, "big") if data else 0
-                if not self._write_range(group, start, length, raw):
-                    self._refresh_extension_row(group, row, start, length)
-                    return
-            elif column == 5:
-                try:
-                    raw = int(item.text().strip(), 0)
-                except ValueError:
-                    self._log("ERR", f"原始值必须是整数: {item.text()}")
-                    self._refresh_extension_row(group, row, start, length)
-                    return
-                if not self._write_range(group, start, length, raw):
-                    self._refresh_extension_row(group, row, start, length)
-                    return
-            else:
-                return
-            self._refresh_extension_row(group, row, start, length)
+        if spec[0] != "point" or spec[2].kind == "YK":
             return
 
         point = spec[2]
@@ -2787,85 +2669,6 @@ class MainWindow(QMainWindow):
             return
 
         self._refresh_numeric_row(group, point, row)
-
-    @staticmethod
-    def _unmapped_ranges(group: Group) -> list[tuple[int, int]]:
-        """找出数据区里没有被 XML 点覆盖的连续区间。"""
-        total = len(group.data)
-        if total <= 0:
-            return []
-
-        intervals: list[tuple[int, int]] = []
-        for point in group.points:
-            if point.kind in ("YC", "FIX") and point.inf > 0:
-                start = max(0, min(point.fun, total))
-                end = max(start, min(point.fun + point.inf, total))
-                if end > start:
-                    intervals.append((start, end))
-            elif point.kind == "YX" and 0 <= point.fun < total:
-                intervals.append((point.fun, point.fun + 1))
-
-        if not intervals:
-            return [(0, total)]
-
-        intervals.sort()
-        merged: list[list[int]] = []
-        for start, end in intervals:
-            if not merged or start > merged[-1][1]:
-                merged.append([start, end])
-            else:
-                merged[-1][1] = max(merged[-1][1], end)
-
-        gaps: list[tuple[int, int]] = []
-        cursor = 0
-        for start, end in merged:
-            if cursor < start:
-                gaps.append((cursor, start - cursor))
-            cursor = max(cursor, end)
-        if cursor < total:
-            gaps.append((cursor, total - cursor))
-        return gaps
-
-    def _refresh_extension_row(
-        self, group: Group, row: int, start: int, length: int
-    ) -> None:
-        self._updating = True
-        self.table.blockSignals(True)
-        try:
-            raw = self._read_range(group, start, length)
-            show_decimal = 0 < length <= 4
-            raw_dec = str(raw) if show_decimal else "-"
-            self.table.item(row, 4).setText(
-                format_hex(group.data[start : start + length])
-            )
-            self.table.item(row, 5).setText(raw_dec)
-            self.table.item(row, 7).setText(raw_dec)
-        finally:
-            self.table.blockSignals(False)
-            self._updating = False
-
-    def _read_range(self, group: Group, start: int, length: int) -> int:
-        if length <= 0:
-            return 0
-        end = start + length
-        if end > len(group.data):
-            group.data.extend(b"\x00" * (end - len(group.data)))
-        return int.from_bytes(group.data[start:end], "big")
-
-    def _write_range(
-        self, group: Group, start: int, length: int, raw: int
-    ) -> bool:
-        if length <= 0:
-            return False
-        max_raw = (1 << (8 * length)) - 1
-        if raw < 0 or raw > max_raw:
-            self._log("ERR", f"扩展字段超出范围 0..{max_raw}")
-            return False
-        end = start + length
-        if end > len(group.data):
-            group.data.extend(b"\x00" * (end - len(group.data)))
-        group.data[start:end] = int(raw).to_bytes(length, "big")
-        return True
 
     def _reset_data(self) -> None:
         if self.protocol_mode == "modbus":
@@ -3087,6 +2890,7 @@ class MainWindow(QMainWindow):
         self._port_scan_timer.stop()
         self._reconnect_timer.stop()
         self.battery_timer.stop()
+        self._rx_timeout_timer.stop()
         if self.port.isOpen():
             self.port.close()
         super().closeEvent(event)

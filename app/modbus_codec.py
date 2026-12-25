@@ -68,7 +68,11 @@ class ModbusCodec:
 
     @staticmethod
     def extract(buf: bytearray) -> list[ModbusFrame]:
-        """从串口缓冲区提取完整 Modbus 帧；不完整时保留等待。"""
+        """从串口缓冲区提取 Modbus 帧。
+
+        不完整帧保留等待；未知功能码或 CRC 错误只丢 1 字节重新同步，
+        避免一次吞掉紧随其后的有效帧。残帧长时间未收齐的清理由上层超时处理。
+        """
         frames: list[ModbusFrame] = []
         while buf:
             if len(buf) < 2:
@@ -78,10 +82,35 @@ class ModbusCodec:
             length = ModbusCodec._frame_length(func, buf)
 
             if length is None:
-                # 未知功能码：先等 8 字节，再按坏帧丢弃 1 字节重新同步
-                if len(buf) < 8:
+                if func in VARIABLE_FUNCS and len(buf) < 7:
+                    # 变长帧连功能码/字节计数头部都没收齐，先等下一包
                     break
-                raw = bytes(buf[:8])
+                # 未知功能码立即丢 1 字节重同步，不死等满 8 字节把队首卡死
+                del buf[:1]
+                frames.append(
+                    ModbusFrame(
+                        bytes((addr, func)),
+                        addr,
+                        func,
+                        b"",
+                        False,
+                        "不支持的功能码",
+                    )
+                )
+                continue
+
+            if length > 256:
+                # Modbus RTU 合法帧最大约 255 字节，字节计数异常时丢 1 字节重同步
+                del buf[:1]
+                continue
+
+            if len(buf) < length:
+                break
+
+            raw = bytes(buf[:length])
+            got = raw[-2] | (raw[-1] << 8)
+            calc = crc16(raw[:-2])
+            if got != calc:
                 del buf[:1]
                 frames.append(
                     ModbusFrame(
@@ -89,28 +118,14 @@ class ModbusCodec:
                         raw[0],
                         raw[1],
                         raw[2:-2],
-                        valid=False,
-                        error="不支持的功能码",
+                        False,
+                        "CRC 错误",
                     )
                 )
                 continue
 
-            if len(buf) < length:
-                break
-
-            raw = bytes(buf[:length])
             del buf[:length]
-            got = raw[-2] | (raw[-1] << 8)
-            calc = crc16(raw[:-2])
-            valid = got == calc
             frames.append(
-                ModbusFrame(
-                    raw,
-                    raw[0],
-                    raw[1],
-                    raw[2:-2],
-                    valid=valid,
-                    error="" if valid else "CRC 错误",
-                )
+                ModbusFrame(raw, raw[0], raw[1], raw[2:-2], True, "")
             )
         return frames

@@ -8,10 +8,12 @@ if not exist .venv\Scripts\python.exe (
     exit /b 1
 )
 
-echo [1/3] 安装/更新 PyInstaller...
-.venv\Scripts\python.exe -m pip install --upgrade pyinstaller
+echo [1/3] 检查 PyInstaller...
+.venv\Scripts\python.exe -m PyInstaller --version >nul 2>&1
 if errorlevel 1 (
-    echo [错误] PyInstaller 安装失败。
+    echo [错误] 当前 .venv 未安装 PyInstaller，脚本不会自动安装或升级环境。
+    echo 请先自行执行下面命令安装后再运行本脚本：
+    echo   .venv\Scripts\python.exe -m pip install pyinstaller
     pause
     exit /b 1
 )
@@ -26,20 +28,27 @@ if not errorlevel 1 (
     ping -n 2 127.0.0.1 >nul
 )
 if exist build rmdir /s /q build
-if errorlevel 1 (
+if exist build (
     echo [错误] 无法清理 build 目录，请确认没有其他程序占用。
     pause
     exit /b 1
 )
-if exist dist rmdir /s /q dist
-if errorlevel 1 (
-    echo [错误] 无法清理 dist 目录，请确认没有资源管理器窗口或杀毒软件正在占用该目录。
+if exist dist\ChargerSim rmdir /s /q dist\ChargerSim
+if exist dist\ChargerSim (
+    echo [错误] 无法清理 dist\ChargerSim 目录，请确认没有资源管理器窗口或杀毒软件正在占用该目录。
     pause
     exit /b 1
 )
 
 echo [3/3] 打包 one-folder 版本...
-.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --windowed --noupx --name ChargerSim --paths . app\main.py
+.venv\Scripts\python.exe -c "from app.ui_style import ensure_app_icon; ensure_app_icon()"
+if errorlevel 1 (
+    echo [错误] 生成应用图标失败。
+    pause
+    exit /b 1
+)
+if not exist "%TEMP%\chargersim_spec" mkdir "%TEMP%\chargersim_spec"
+.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --distpath dist --workpath build --specpath "%TEMP%\chargersim_spec" --windowed --noupx --icon "%TEMP%\chargersim_icon.ico" --name ChargerSim app\main.py
 if errorlevel 1 (
     echo [错误] 打包失败。
     pause

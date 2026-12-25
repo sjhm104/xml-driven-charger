@@ -62,7 +62,7 @@ Modbus 模式不自动加载 XML，切换协议或启动后都需要手动加载
 | 文件 | 用途 |
 |---|---|
 | `data/point_formats.json` | 点格式（运行时生成） |
-| `data/battery_config.json` | 电池点值配置（运行时生成） |
+| `data/battery_config.json` | 电池点值配置（运行时生成，按 XML 文件名分节隔离，不同型号互不串用） |
 | `data/preset*.json` | 预设值 |
 | `data/frames*.txt` / `data/frames*.md` | 报文导出 |
 | `data/events*.txt` | 运行日志导出 |
@@ -117,8 +117,13 @@ python -m venv .venv
 重新打包：
 
 ```bat
+.venv\Scripts\python.exe -m pip install pyinstaller
 build_exe.bat
 ```
+
+- 打包参数统一写在 `build_exe.bat` 中（生成 spec 放到系统临时目录，不依赖 git 忽略的本地 spec），`build_exe.bat` 不会自动安装/升级 PyInstaller（未安装时给出上面安装命令后退出）。
+- 打包脚本会自动关闭正在运行的旧 `ChargerSim.exe` 再清理目录（只删 `build` 和 `dist\ChargerSim`，保留 `dist` 下的 `.zip` 文件）；若仍提示目录拒绝访问，请检查资源管理器窗口或杀毒软件是否正占用 `dist\ChargerSim`。
+- exe 与窗口使用内置矢量绘制的电池闪电图标。
 
 输出：
 
@@ -130,6 +135,6 @@ dist\ChargerSim\ChargerSim.exe
 
 ## 6. 版本
 
-- 工具版本：0.2
+- 工具版本：0.3
 - 规约：通用 EB90（modbus规约版本 2 语义）
 - 打包方式：PyInstaller one-folder

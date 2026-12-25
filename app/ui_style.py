@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import struct
 import tempfile
 
 from PySide6.QtCore import QPointF, QRectF, Qt
@@ -10,13 +11,22 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QIcon,
+    QImage,
+    QLinearGradient,
     QPainter,
+    QPainterPath,
     QPalette,
     QPen,
     QPixmap,
     QPolygonF,
 )
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QProxyStyle,
+    QStyle,
+    QStyleFactory,
+    QWidget,
+)
 
 # 苹果浅色体系常用色
 BG_WINDOW = "#F5F5F7"
@@ -67,61 +77,190 @@ def _pixmap(width: int, height: int, draw, dpr: float = 1.0) -> QPixmap:
     return pm
 
 
-def _draw_check(painter: QPainter) -> None:
-    pen = QPen(QColor("#FFFFFF"), 2.0)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    painter.setPen(pen)
-    painter.drawPolyline(
-        QPolygonF([QPointF(4.0, 8.4), QPointF(6.9, 11.3), QPointF(12.2, 4.8)])
-    )
+class MacVectorStyle(QProxyStyle):
+    """矢量绘制勾选框和上下/下拉箭头，保证 100%~200% DPI 下都清晰居中。"""
 
+    def drawPrimitive(self, element, option, painter, widget=None) -> None:
+        if element == QStyle.PrimitiveElement.PE_IndicatorCheckBox:
+            self._draw_check_box(option, painter)
+            return
+        super().drawPrimitive(element, option, painter, widget)
 
-def _draw_chevron(points: list[tuple[float, float]], color: str = "#3A3A3C") -> None:
-    def _inner(painter: QPainter) -> None:
-        pen = QPen(QColor(color), 1.6)
+    @staticmethod
+    def _draw_check_box(option, painter: QPainter) -> None:
+        r = QRectF(option.rect).adjusted(0.5, 0.5, -0.5, -0.5)
+        enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+        checked = bool(option.state & QStyle.StateFlag.State_On)
+        partial = bool(option.state & QStyle.StateFlag.State_NoChange)
+        hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+        bg = QColor(ACCENT) if checked else QColor("#FFFFFF")
+        border_color = QColor(ACCENT) if checked else QColor("#B8B8C0")
+        if hover and not checked and enabled:
+            border_color = QColor(ACCENT)
+        if not enabled:
+            bg = QColor("#DCEBFF") if checked else QColor("#F2F2F7")
+            border_color = QColor("#A9CFF8") if checked else QColor("#E4E4E9")
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(bg)
+        painter.setPen(QPen(border_color, 1.0))
+        radius = r.width() * 0.25
+        painter.drawRoundedRect(r, radius, radius)
+
+        pen = QPen(QColor("#FFFFFF" if enabled else "#7A7A82"), max(1.6, r.width() * 0.13))
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
-        painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in points]))
 
-    return _inner
+        if partial:
+            painter.drawLine(
+                QPointF(r.left() + r.width() * 0.26, r.center().y()),
+                QPointF(r.right() - r.width() * 0.26, r.center().y()),
+            )
+        elif checked:
+            path = QPainterPath()
+            path.moveTo(r.left() + r.width() * 0.24, r.top() + r.height() * 0.52)
+            path.lineTo(r.left() + r.width() * 0.44, r.top() + r.height() * 0.72)
+            path.lineTo(r.left() + r.width() * 0.77, r.top() + r.height() * 0.28)
+            painter.drawPath(path)
+        painter.restore()
+
+    def pixelMetric(self, metric, option=None, widget=None) -> int:
+        if metric in (
+            QStyle.PixelMetric.PM_IndicatorWidth,
+            QStyle.PixelMetric.PM_IndicatorHeight,
+        ):
+            return 16
+        return super().pixelMetric(metric, option, widget)
 
 
-def ensure_theme_assets() -> dict[str, str]:
-    """把勾选/箭头小图标写到临时目录，返回正斜杠路径供 QSS 使用。"""
-    root = Path(tempfile.gettempdir()) / "chargersim_macos_ui"
+def _draw_app_icon(painter: QPainter, size: int) -> None:
+    """蓝底圆角方块 + 白色电池 + 蓝色闪电，纯矢量不依赖字体。"""
+    s = float(size)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(Qt.PenStyle.NoPen)
+
+    grad = QLinearGradient(0.0, 0.0, s, s)
+    grad.setColorAt(0.0, QColor("#2D90FF"))
+    grad.setColorAt(1.0, QColor("#0066DE"))
+    painter.setBrush(grad)
+    painter.drawRoundedRect(QRectF(0, 0, s, s), s * 0.22, s * 0.22)
+
+    painter.setBrush(QColor("#FFFFFF"))
+    painter.drawRoundedRect(QRectF(s * 0.38, s * 0.14, s * 0.24, s * 0.08), s * 0.02, s * 0.02)
+    painter.drawRoundedRect(QRectF(s * 0.27, s * 0.23, s * 0.46, s * 0.62), s * 0.08, s * 0.08)
+
+    bolt = QPolygonF(
+        [
+            QPointF(s * 0.54, s * 0.30),
+            QPointF(s * 0.39, s * 0.55),
+            QPointF(s * 0.49, s * 0.55),
+            QPointF(s * 0.45, s * 0.76),
+            QPointF(s * 0.61, s * 0.49),
+            QPointF(s * 0.51, s * 0.49),
+        ]
+    )
+    painter.setBrush(QColor(ACCENT))
+    painter.drawPolygon(bolt)
+    painter.restore()
+
+
+def _render_icon_image(size: int) -> QImage:
+    img = QImage(size, size, QImage.Format.Format_RGBA8888)
+    img.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(img)
+    _draw_app_icon(painter, size)
+    painter.end()
+    return img
+
+
+def build_window_icon() -> QIcon:
+    icon = QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        icon.addPixmap(QPixmap.fromImage(_render_icon_image(size)))
+    return icon
+
+
+def ensure_app_icon() -> str:
+    """生成标准未压缩 32 位多尺寸 ICO（16~256），返回文件路径供打包/窗口使用。"""
+    target = Path(tempfile.gettempdir()) / "chargersim_icon.ico"
+    sizes = (16, 24, 32, 48, 64, 128, 256)
+    images_data: list[bytes] = []
+    for size in sizes:
+        img = _render_icon_image(size).convertToFormat(QImage.Format.Format_RGBA8888)
+        bits = memoryview(img.constBits()) if hasattr(img, "constBits") else bytes(img.bits())
+        raw = bytes(bits)[: size * size * 4]
+        bgra = bytearray()
+        # Windows ICO 像素自底向上存储，顺序 BGRA
+        for y in range(size - 1, -1, -1):
+            row = raw[y * size * 4 : (y + 1) * size * 4]
+            for x in range(size):
+                r, g, b, a = row[x * 4 : x * 4 + 4]
+                bgra.extend((b, g, r, a))
+        and_stride = ((size + 31) // 32) * 4
+        and_mask = b"\x00" * (and_stride * size)
+        bih = struct.pack(
+            "<IiiHHIIiiII",
+            40,
+            size,
+            size * 2,
+            1,
+            32,
+            0,
+            len(bgra),
+            0,
+            0,
+            0,
+            0,
+        )
+        images_data.append(bih + bytes(bgra) + and_mask)
+
+    header_size = 6 + 16 * len(sizes)
+    offset = header_size
+    out = bytearray(struct.pack("<HHH", 0, 1, len(sizes)))
+    for size, data in zip(sizes, images_data):
+        w = 0 if size >= 256 else size
+        out.extend(struct.pack("<BBBBHHII", w, w, 0, 0, 1, 32, len(data), offset))
+        offset += len(data)
+    for data in images_data:
+        out.extend(data)
+
+    target.write_bytes(bytes(out))
+    return str(target)
+
+
+def ensure_arrow_assets() -> dict[str, str]:
+    """生成 64x64 超采样下拉箭头 PNG，QSS 缩放到子控件后任意 DPI 都清晰。"""
+    root = Path(tempfile.gettempdir()) / "chargersim_ui_v2"
     root.mkdir(parents=True, exist_ok=True)
 
-    assets = {
-        "check": _pixmap(16, 16, _draw_check),
-        "chevron_down": _pixmap(
-            16,
-            16,
-            _draw_chevron([(5.0, 6.5), (8.0, 9.5), (11.0, 6.5)]),
-        ),
-        "chevron_up": _pixmap(
-            16,
-            16,
-            _draw_chevron([(5.0, 9.5), (8.0, 6.5), (11.0, 9.5)]),
-        ),
-        "spin_up": _pixmap(
-            10,
-            10,
-            _draw_chevron([(3.0, 6.0), (5.0, 4.0), (7.0, 6.0)]),
-        ),
-        "spin_down": _pixmap(
-            10,
-            10,
-            _draw_chevron([(3.0, 4.0), (5.0, 6.0), (7.0, 4.0)]),
-        ),
-    }
-    paths: dict[str, str] = {}
-    for name, pm in assets.items():
+    def chevron(name: str, up: bool) -> str:
+        img = QImage(64, 64, QImage.Format.Format_ARGB32)
+        img.fill(Qt.GlobalColor.transparent)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor("#3A3A3C"), 10.0)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        pts = (
+            [(14, 40), (32, 22), (50, 40)]
+            if up
+            else [(14, 24), (32, 42), (50, 24)]
+        )
+        p.drawPolyline(QPolygonF([QPointF(x, y) for x, y in pts]))
+        p.end()
         target = root / f"{name}.png"
-        pm.save(str(target), "PNG")
-        paths[name] = target.as_posix()
-    return paths
+        img.save(str(target), "PNG")
+        return target.as_posix()
+
+    return {
+        "arrow_down": chevron("arrow_down", up=False),
+        "arrow_up": chevron("arrow_up", up=True),
+    }
 
 
 def category_icons() -> dict[str, QIcon]:
@@ -183,7 +322,8 @@ def category_icons() -> dict[str, QIcon]:
     }
 
 
-def build_stylesheet(paths: dict[str, str]) -> str:
+def build_stylesheet() -> str:
+    arrows = ensure_arrow_assets()
     return f"""
 * {{
     font-family: "SF Pro Text", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif;
@@ -367,9 +507,9 @@ QComboBox::drop-down {{
     border: none;
 }}
 QComboBox::down-arrow {{
-    image: url({paths['chevron_down']});
-    width: 16px;
-    height: 16px;
+    image: url({arrows['arrow_down']});
+    width: 14px;
+    height: 14px;
 }}
 QComboBox QAbstractItemView {{
     background-color: #FFFFFF;
@@ -403,38 +543,19 @@ QSpinBox::down-button, QDoubleSpinBox::down-button {{
     background: transparent;
 }}
 QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
-    image: url({paths['spin_up']});
-    width: 10px;
-    height: 10px;
+    image: url({arrows['arrow_up']});
+    width: 11px;
+    height: 11px;
 }}
 QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
-    image: url({paths['spin_down']});
-    width: 10px;
-    height: 10px;
+    image: url({arrows['arrow_down']});
+    width: 11px;
+    height: 11px;
 }}
 
 QCheckBox {{
-    spacing: 7px;
+    spacing: 8px;
     background: transparent;
-}}
-QCheckBox::indicator {{
-    width: 18px;
-    height: 18px;
-    border-radius: 4px;
-    border: 1px solid #C7C7CC;
-    background-color: #FFFFFF;
-}}
-QCheckBox::indicator:hover {{
-    border-color: {ACCENT};
-}}
-QCheckBox::indicator:checked {{
-    background-color: {ACCENT};
-    border: 1px solid {ACCENT};
-    image: url({paths['check']});
-}}
-QCheckBox::indicator:disabled {{
-    background-color: #F2F2F7;
-    border-color: #E4E4E9;
 }}
 
 QListWidget {{
@@ -618,7 +739,13 @@ def apply_macos_theme(app: QApplication | None = None) -> None:
     if app is None:
         return
 
-    app.setStyle("Fusion")
+    # 先安装矢量绘制的基础样式，再挂 QSS（QSS 不写 indicator 位图规则），
+    # 使勾选框与箭头在不同 DPI 缩放下始终走矢量路径绘制。
+    base_style = QStyleFactory.create("Fusion")
+    proxy_style = MacVectorStyle(base_style)
+    proxy_style.setParent(app)
+    app.setStyle(proxy_style)
+    app.setWindowIcon(build_window_icon())
     font = QFont()
     font.setFamilies(
         [
@@ -647,4 +774,4 @@ def apply_macos_theme(app: QApplication | None = None) -> None:
     palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#5A5A60"))
     app.setPalette(palette)
 
-    app.setStyleSheet(build_stylesheet(ensure_theme_assets()))
+    app.setStyleSheet(build_stylesheet())

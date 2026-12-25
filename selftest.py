@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import struct
 import tempfile
 
@@ -19,7 +20,7 @@ from app.battery_model import (
     role_for_point,
     save_battery_config,
 )
-from app.device_model import DeviceModel, Point, format_hex, parse_hex
+from app.device_model import DeviceModel, Group, Point, format_hex, parse_hex
 from app.fault_injector import FaultConfig, FaultInjector
 from app.frame_codec import FrameCodec
 from app.point_format import PointFormat
@@ -29,7 +30,8 @@ from app.protocol_defaults import apply_group_defaults, defaults_for_xml
 from app.preset_store import apply_preset, collect_preset, load_preset, save_preset
 from app.modbus_codec import ModbusCodec, crc16
 from app.modbus_engine import ModbusEngine
-from app.modbus_model import ModbusModel, apply_modbus_snapshot
+from app.modbus_model import ModbusModel, ModbusRegister, apply_modbus_snapshot
+from app.yx_sim import YxSimController
 from app.xml_validator import validate_device
 
 XML_PATH = Path(r"E:\充电机\充电机参考装置类型表\DMP2219_Pow_CQ1000WTJND.xml")
@@ -684,6 +686,181 @@ def main() -> int:
         "area=holding 只写保持寄存器，不碰状态线圈",
     )
 
+    print("== 分帧重同步与残帧边界 ==")
+    g1 = ModbusCodec.build(0x03, 0x03, bytes.fromhex("20 01 00 0B"))
+    g2 = ModbusCodec.build(0x03, 0x03, bytes.fromhex("20 02 00 02"))
+    noisy = bytearray(b"\xAA") + bytearray(g1) + bytearray(g2)
+    frames = ModbusCodec.extract(noisy)
+    check(
+        [f.raw for f in frames if f.valid] == [g1, g2] and not noisy,
+        "Modbus 前置 1 噪声字节（地址 0x03）后两条合法帧全部恢复且缓冲清空",
+    )
+    unk_short = bytearray(bytes.fromhex("15 77 00")) + bytearray(g1)
+    frames = ModbusCodec.extract(unk_short)
+    check(
+        [f.raw for f in frames if f.valid] == [g1] and not unk_short,
+        "Modbus 未知功能码不足 8 字节也不卡队首",
+    )
+    bad_crc_frame = bytearray(g1)
+    bad_crc_frame[-1] ^= 0xFF
+    bad_then_good = bad_crc_frame + bytearray(g2)
+    frames = ModbusCodec.extract(bad_then_good)
+    check(
+        [f.raw for f in frames if f.valid] == [g2],
+        "Modbus CRC 错帧后紧跟的合法帧不丢失",
+    )
+    w10 = ModbusCodec.build(
+        0x15, 0x10, bytes.fromhex("50 02 00 02 04 00 18 00 28")
+    )
+    part = bytearray(w10[:5])
+    check(
+        ModbusCodec.extract(part) == [] and len(part) == 5,
+        "Modbus 0x10 变长帧头部未齐时保留半帧等待",
+    )
+    part.extend(w10[5:])
+    check(
+        len(ModbusCodec.extract(part)) == 1 and not part,
+        "Modbus 0x10 变长帧补齐后正常解析",
+    )
+    corrupt_len = bytearray(bytes.fromhex("15 10 20 00 00 FF 00 01 02 03"))
+    corrupt_len.extend(g1)
+    frames = ModbusCodec.extract(corrupt_len)
+    check(
+        any(f.valid and f.raw == g1 for f in frames),
+        "Modbus 异常字节计数不导致长帧卡死",
+    )
+
+    print("== 电池点值按 XML 型号隔离 ==")
+    with tempfile.TemporaryDirectory() as temp_dir:
+        cfg_path = Path(temp_dir) / "battery_config.json"
+        save_battery_config(
+            cfg_path,
+            BatteryConfig(point_values={"1/1/0/2/YC": 48.0}),
+            "MODEL_A",
+        )
+        save_battery_config(
+            cfg_path,
+            BatteryConfig(point_values={"1/1/0/2/YC": 26.5}),
+            "MODEL_B",
+        )
+        check(
+            load_battery_config(cfg_path, "MODEL_A").point_values
+            == {"1/1/0/2/YC": 48.0}
+            and load_battery_config(cfg_path, "MODEL_B").point_values
+            == {"1/1/0/2/YC": 26.5},
+            "同一点键在不同型号配置文件中各自独立互不覆盖",
+        )
+        check(
+            load_battery_config(cfg_path, "MODEL_C").point_values == {},
+            "未保存过的型号不继承其他型号点值",
+        )
+        save_battery_config(cfg_path, BatteryConfig(), "MODEL_A")
+        check(
+            load_battery_config(cfg_path, "MODEL_A").point_values == {}
+            and load_battery_config(cfg_path, "MODEL_B").point_values
+            == {"1/1/0/2/YC": 26.5},
+            "清空某型号点值不影响其他型号",
+        )
+        cfg_path.write_text(
+            json.dumps({"point_values": {"legacy": 7.5}}), encoding="utf-8"
+        )
+        check(
+            load_battery_config(cfg_path, None).point_values
+            == {"legacy": 7.5}
+            and load_battery_config(cfg_path, "MODEL_A").point_values == {},
+            "旧版无型号配置可测试兼容读取，但不会套到具体型号上",
+        )
+
+    print("== 0x1A 按点权限写入与回显 ==")
+    mix_fix_xml = """<?xml version="1.0" encoding="GB2312"?>
+<IEDDefine><FixValDefine Count="4">
+<FixValDefine0 Id="0" GroupNo="27" EntryNo="3" FUN="0" INF="2" DataReference="R" Name="只读剩余容量" Enable="1"/>
+<FixValDefine1 Id="1" GroupNo="27" EntryNo="3" FUN="2" INF="2" DataReference="RW" Name="电池容量" Enable="1"/>
+<FixValDefine2 Id="2" GroupNo="27" EntryNo="3" FUN="4" INF="2" DataReference="W" Name="只写跳过参数" Enable="1"/>
+<FixValDefine3 Id="3" GroupNo="27" EntryNo="3" FUN="6" INF="2" DataReference="RW" Name="设定周期" Enable="1"/>
+</FixValDefine></IEDDefine>"""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        mix_path = Path(temp_dir) / "MIXFIX.xml"
+        mix_path.write_text(mix_fix_xml, encoding="gb18030")
+        mix_dev = DeviceModel()
+        mix_dev.load_xml(mix_path)
+        mix_group = mix_dev.find(0x1B, 0x03)
+        assert mix_group is not None
+        check(
+            len(mix_group.points) == 3 and len(mix_group.data) == 8,
+            "交错组只保留 3 个可读/读写点，W 点跳过但偏移位置保留",
+        )
+        mix_group.data = bytearray(parse_hex("11 11 22 22 00 00 33 33"))
+        mix_engine = ProtocolEngine(mix_dev)
+        w_req = FrameCodec.build(1, 0x1A, 0x03, parse_hex("AA AA BB BB CC CC DD DD"))
+        w_resp = mix_engine.handle(
+            FrameCodec.extract(bytearray(w_req))[0]
+        )
+        assert w_resp is not None
+        check(
+            mix_group.data[0:2] == b"\x11\x11"
+            and mix_group.data[2:4] == b"\xBB\xBB"
+            and mix_group.data[4:6] == b"\x00\x00"
+            and mix_group.data[6:8] == b"\xDD\xDD",
+            "0x1A 不覆盖中间只读 R 点与 W 空洞，只写 RW 点偏移",
+        )
+        check(
+            bytes(w_resp[6:-1])
+            == parse_hex("11 11 BB BB 00 00 DD DD"),
+            "0x1A 回显组内真实数据区（R 字节回真实值而非请求值）",
+        )
+        short_resp = mix_engine.handle(
+            FrameCodec.extract(
+                bytearray(FrameCodec.build(1, 0x1A, 0x03, parse_hex("FE DC BA 98")))
+            )[0]
+        )
+        assert short_resp is not None
+        check(
+            short_resp[6:-1] == parse_hex("11 11 BA 98")
+            and mix_group.data[6:8] == b"\xDD\xDD",
+            "0x1A 短数据区只写覆盖到的点，回显长度与请求一致",
+        )
+        r_resp = mix_engine.handle(
+            FrameCodec.extract(bytearray(FrameCodec.build(1, 0x1B, 0x03)))[0]
+        )
+        assert r_resp is not None
+        check(
+            bytes(r_resp[6:-1]) == bytes(mix_group.data[: mix_group.read_length()]),
+            "0x1B 读回与组内可读数据区一致",
+        )
+
+    print("== 遥信手动覆盖控制器纯逻辑 ==")
+    ctrl = YxSimController()
+    g_yx = Group(1, 2, "YX", [Point("YX", "测试位", 1, 2, 0, 0)], bytearray(1))
+    reg_yx = ModbusRegister("coil", 1, "测试线圈", kind="YX", category="遥信")
+    ctrl.eb90_points["k"] = (g_yx, g_yx.points[0])
+    ctrl.mb_points["mb:1"] = reg_yx
+    check(
+        ctrl.set_user("k", True)
+        and ctrl.value_of("k") is True
+        and ctrl.set_user("mb:1", False)
+        and reg_yx.manual
+        and reg_yx.value == 0,
+        "控制器用户勾选/取消直接写合/分并记录手动标记",
+    )
+    ctrl.clear_manual()
+    check(
+        not ctrl.manual
+        and "k" in ctrl.eb90_points
+        and "mb:1" in ctrl.mb_points
+        and not reg_yx.manual,
+        "clear_manual 清手动指定但保留点映射",
+    )
+    ctrl.set_user("k", True)
+    ctrl.set_user("mb:1", True)
+    ctrl.all_off()
+    check(
+        ctrl.value_of("k") is False
+        and ctrl.value_of("mb:1") is False
+        and not ctrl.manual,
+        "all_off 把所有已登记遥信置分并清空手动指定",
+    )
+
     print("== 主窗口界面与遥信模拟（离屏） ==")
     gui_ok = run_gui_selftest(check)
     check(gui_ok, "主窗口界面与遥信切换测试通过")
@@ -706,9 +883,15 @@ def run_gui_selftest(check) -> bool:
 
     app = QApplication.instance() or QApplication([])
     win = MainWindow()
-    win.battery_timer.stop()
-    win._port_scan_timer.stop()
-    win._reconnect_timer.stop()
+    for t in (
+        win.battery_timer,
+        win._port_scan_timer,
+        win._reconnect_timer,
+        win._rx_timeout_timer,
+    ):
+        t.stop()
+    temp_cfg_dir = tempfile.TemporaryDirectory()
+    win.battery_config_path = Path(temp_cfg_dir.name) / "battery_config.json"
     try:
         from PySide6.QtWidgets import QLabel
 
@@ -1046,6 +1229,92 @@ def run_gui_selftest(check) -> bool:
         )
         win.hide()
 
+        # 死代码已移除 & 主题图标/矢量勾选检查
+        check(
+            not hasattr(win, "_unmapped_ranges")
+            and not hasattr(win, "_current_group")
+            and not hasattr(win, "_on_table_row_changed")
+            and not hasattr(win, "_populate_extension_row")
+            and win._yx_manual is win.yx_sim.manual,
+            "主窗口死代码清理且遥信控制器共享引用一致",
+        )
+        from PySide6.QtGui import QImage
+        from PySide6.QtWidgets import QCheckBox
+        from PySide6.QtCore import Qt
+
+        cb_test = QCheckBox("像素测试")
+        cb_test.setChecked(True)
+        cb_test.resize(120, 28)
+        cb_test.show()
+        img = QImage(cb_test.width(), cb_test.height(), QImage.Format.Format_RGBA8888)
+        img.fill(Qt.GlobalColor.white)
+        cb_test.render(img)
+        cb_test.close()
+        blue = []
+        for y in range(img.height()):
+            for x in range(24):
+                c = img.pixelColor(x, y)
+                if abs(c.red()) < 30 and abs(c.green() - 122) < 30 and c.blue() > 220:
+                    blue.append((x, y))
+        check(
+            len(blue) > 40
+            and not app.windowIcon().isNull()
+            and "QCheckBox::indicator" not in app.styleSheet(),
+            "窗口图标已设置且勾选框由矢量样式绘制（QSS 无位图覆盖规则）",
+        )
+
+        # EB90 伪长头残帧在超时后被清理，随后真实帧能正常解析
+        real_req = FrameCodec.build(1, 0x01, 0x01)
+        win.protocol_mode = "eb90"
+        win._rx_buffer = bytearray(b"\xEB\x90\xC8\x01\x01") + bytearray(real_req)
+        win._last_rx_ms = 10_000
+        check(
+            not win._check_rx_timeout(10_020)
+            and len(win._rx_buffer) > 0
+            and win._check_rx_timeout(10_000 + 100)
+            and not win._rx_buffer,
+            "EB90 伪长头残帧空闲超时后清空缓冲",
+        )
+        win._rx_buffer.extend(real_req)
+        recovered = FrameCodec.extract(win._rx_buffer)
+        check(
+            len(recovered) == 1 and recovered[0].valid and not win._rx_buffer,
+            "残帧清理后紧随的真实 EB90 帧正常解析",
+        )
+
+        # 主窗口跨 XML 点值隔离联动
+        win._load_xml_path(str(XML_PATH))
+        yc_point = win.device.find(1, 1).points[0]
+        yc_key = point_key(yc_point)
+        save_battery_config(
+            win.battery_config_path,
+            BatteryConfig(point_values={yc_key: 48.0}),
+            XML_PATH.stem,
+        )
+        win._load_xml_path(str(XML_PATH))
+        saved_for_a = win.battery_model.config.point_values.get(yc_key)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            other_xml = Path(temp_dir) / "OTHER_MODEL_X.xml"
+            other_xml.write_text(
+                """<?xml version="1.0" encoding="GB2312"?>
+<IEDDefine><MeasureDefine Count="1">
+<MeasureDefine0 GroupNo="1" EntryNo="1" FUN="0" INF="2" Name="另一种型号电压" Factor="1" Enable="1"/>
+</MeasureDefine></IEDDefine>""",
+                encoding="gb18030",
+            )
+            win._load_xml_path(str(other_xml))
+            other_vals = dict(win.battery_model.config.point_values)
+            win._apply_battery_snapshot()
+            raw_after = bytes(win.device.find(1, 1).data[:2])
+            win._load_xml_path(str(XML_PATH))
+            check(
+                saved_for_a == 48.0
+                and yc_key not in other_vals
+                and int.from_bytes(raw_after, "big") != 48000
+                and win.battery_model.config.point_values.get(yc_key) == 48.0,
+                "主窗口切换 XML 不套用其他型号点值，切回原型号又恢复本型号配置",
+            )
+
         # 对话框可正常构建
         bdlg = BatteryConfigDialog(win, win.battery_model.config, win.device)
         mdlg = ModbusConfigDialog(win, win.modbus_model)
@@ -1054,11 +1323,16 @@ def run_gui_selftest(check) -> bool:
         mdlg.close()
         return True
     finally:
-        win.battery_timer.stop()
-        win._port_scan_timer.stop()
-        win._reconnect_timer.stop()
+        for t in (
+            win.battery_timer,
+            win._port_scan_timer,
+            win._reconnect_timer,
+            win._rx_timeout_timer,
+        ):
+            t.stop()
         win.deleteLater()
         app.processEvents()
+        temp_cfg_dir.cleanup()
 
 
 if __name__ == "__main__":

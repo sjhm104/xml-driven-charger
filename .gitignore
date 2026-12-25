@@ -8,6 +8,7 @@ __pycache__/
 
 # 打包产物
 build/
+release/
 dist/
 *.spec
 

@@ -55,11 +55,13 @@ build_exe.bat
 | `app/main.py` | 入口（调用 `apply_macos_theme`） |
 | `app/ui_style.py` | macOS 浅色主题：Fusion + QSS、配色常量、运行时绘制勾选/箭头/分类图标 |
 | `app/main_window.py` | 主窗口、串口、报文监视、电池模型、协议分流 |
+| `app/yx_sim.py` | `YxSimController`：遥信手动指定/置分纯逻辑状态管理（不依赖 Qt） |
 | `app/device_model.py` | EB90 XML 点表模型、访问属性、跳过只写定值 |
 | `app/protocol_engine.py` | EB90 应答引擎（0x01/0x02/0x1A/0x1B/0x83/0x03） |
 | `app/protocol_defaults.py` | 按型号的协议出厂默认值 |
 | `app/battery_model.py` | SOC/电压/告警模型、快照写点 |
 | `app/battery_config_dialog.py` | EB90 电池/点值参数对话框 |
+| `data/battery_config.json` | 按 `profiles[xml_stem].point_values` 分节保存，型号间隔离；有型号加载时不套用旧版无型号配置 |
 | `app/modbus_codec.py` | Modbus-RTU 帧与 CRC16 |
 | `app/modbus_model.py` | Modbus 寄存器模型、上海 XML 解析、状态快照映射 |
 | `app/modbus_engine.py` | Modbus 01/03/05/06/0F/10 应答、异常、地址变更 |
@@ -73,6 +75,7 @@ build_exe.bat
 
 - EB90：`QSerialPort` 字节 → `FrameCodec.extract()` → `MainWindow._handle_frame()` → `ProtocolEngine` → `_send_response()`。
 - Modbus：`QSerialPort` 字节 → `ModbusCodec.extract()` → `_handle_modbus_frame()` → `ModbusEngine` → `_send_response()`。
+- 分帧重同步：Modbus 未知功能码或 CRC 错只丢 1 字节，不死等 8 字节；编解码器层仍保留不完整帧。残帧空闲超时（`RX_IDLE_TIMEOUT_MS=60ms`，由 `_rx_timeout_timer` 和 `_check_rx_timeout` 清理）与缓冲上限在 `MainWindow` 层处理，避免伪长头卡队。
 - 每个 EB90 组的 `bytearray` 是唯一数据源；XML 点只是类型化视图。
 - Modbus 使用独立的 `ModbusModel`，寄存器按 **地址** 存储；不要把 EB90 的 `GroupNo/EntryNo/FUN/INF` 语义套到 Modbus XML。
 
@@ -82,7 +85,7 @@ build_exe.bat
 - 功能码：
   - `0x01` 查询 → `0x81`
   - `0x02` 控制 → `0x82`，结果 1 字节（`0x01` 成功 / `0x81` 失败）
-  - `0x1A` 写定值 → `0x1A`，只回显本次写入的数据区
+  - `0x1A` 写定值 → `0x1A`，按 `FUN` 偏移只写 `point.can_write` 的定值点（不越权写 R 点或 W 空洞），回显与请求等长的组内实际数据区（R 字节回真实值）
   - `0x1B` 读定值 → `0x1B`，只返回可读点，按 XML 实际点表长度，不额外补字段
   - `0x1A/0x0C` 恢复出厂 → 1 字节结果
 - `DataReference`：
@@ -122,6 +125,7 @@ build_exe.bat
 ## 7. 界面约定
 
 - 整体为 macOS 浅色卡片风格（`app/ui_style.py`：浅灰底 `#F5F5F7`、白色圆角卡片、主色 `#007AFF`、合位 `#D70015` 红色加粗）。
+- 勾选框由 `MacVectorStyle` 矢量绘制（QSS 里不要加 `QCheckBox::indicator` 规则，否则会覆盖矢量绘制）；下拉/微调箭头用 64×64 超采样 PNG 缩放显示，兼顾高分屏清晰度。应用/打包图标由 `ensure_app_icon()` 生成多尺寸 ICO。
 - 顶部第二行：协议选择（EB90 / Modbus RTU）、Modbus 地址、XML 文件名、加载 XML、自动应答。
 - 左侧：遥测/遥信/遥控/定值 四类（Modbus 也使用同一界面，不另起分类）；XML 摘要、告警、遥信模拟、电池模型。
 - 遥信模拟每行：复选框勾选状态=当前合/分，右侧徽标只显示 `合` / `分`（合红色加粗、分深色），不要改回“强制合/自动合”分类；按钮用普通白底深字按钮“全部置分”（不要用浅色 link 文字），不提供“已强制 N 项”标签。`_clear_yx_overrides()` 不能清空 `_modbus_yx_points` 映射。
@@ -141,6 +145,7 @@ build_exe.bat
 
 - `build_exe.bat` 必须保持 **GBK（cp936）+ CRLF**，不要把中文脚本存成 UTF-8/LF；`.gitattributes` 已约定 `*.bat text eol=crlf`。
 - 打包脚本不再复制 `templates.json`；`data` 目录由程序启动时自动创建。
+- `build_exe.bat` **只检查不自动安装/升级 PyInstaller**（未安装则提示安装命令并退出，遵守“不自动改环境”）；打包参数与 `--icon`（`ensure_app_icon()` 生成到 `%TEMP%`）统一在 `build_exe.bat` 维护，生成 spec 用 `--specpath` 写到 `%TEMP%\chargersim_spec`（因 `.gitignore` 有 `*.spec`，不依赖/覆盖仓库根目录的本地 spec）；清理目录只删 `build` 和 `dist\ChargerSim`，**保留 `dist` 根目录下用户的 zip 发布包**；目录删除检查用 `if exist` 判断结果，不用易受 `findstr` 影响的 `errorlevel`。
 - 修改后至少运行：
 
 ```bat
