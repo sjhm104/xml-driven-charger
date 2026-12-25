@@ -590,8 +590,14 @@ QTableWidget {{
     outline: none;
 }}
 QTableWidget::item {{
-    padding: 4px 6px;
     border: none;
+}}
+QTableWidget QLineEdit {{
+    min-height: 0px;
+    padding: 2px 6px;
+    border: 1px solid {ACCENT};
+    border-radius: 3px;
+    background-color: #FFFFFF;
 }}
 QTableWidget::item:selected {{
     background-color: #E6F0FF;

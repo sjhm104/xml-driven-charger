@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import struct
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QDateTime, QSettings, QIODevice, QTimer, QSize
-from PySide6.QtGui import QBrush, QColor, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QBrush, QColor, QFontMetrics, QTextCharFormat, QTextCursor
 from PySide6.QtSerialPort import QSerialPort, QSerialPortInfo
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -142,6 +143,8 @@ class MainWindow(QMainWindow):
         self._updating = False
         self.category = "YC"
         self._row_specs: list[tuple] = []
+        # EB90 表格手动改过的遥测原始值覆盖（point_key -> bytes），轮询刷新时保持
+        self._yc_manual: dict[str, bytes] = {}
         self.yx_checkboxes: dict[str, QCheckBox] = {}
         self.yx_state_labels: dict[str, QLabel] = {}
         # 遥信手动指定状态由独立控制器管理；保留字典引用兼容原有访问
@@ -655,6 +658,7 @@ class MainWindow(QMainWindow):
         self._battery_last_state = ""
         self._rx_buffer.clear()
         self._last_rx_ms = 0
+        self._yc_manual.clear()
         self._last_tx = b""
         self._last_tx_ms = 0
         self.device.clear()
@@ -673,8 +677,7 @@ class MainWindow(QMainWindow):
         self.category_list.setVisible(True)
         self.battery_config_btn.setVisible(True)
         self.format_btn.setVisible(not is_modbus)
-        self.modbus_format_label.setVisible(is_modbus)
-        self.modbus_word_combo.setVisible(is_modbus)
+        self._update_modbus_format_visibility()
         self.modbus_word_combo.blockSignals(True)
         index = self.modbus_word_combo.findData(self.modbus_model.coil_word_mode)
         self.modbus_word_combo.setCurrentIndex(index if index >= 0 else 0)
@@ -1274,6 +1277,7 @@ class MainWindow(QMainWindow):
             self._log("ERR", f"保存电池参数失败: {exc}")
 
         self.battery_model.reset()
+        self._yc_manual.clear()
         self._reset_configured_fix_groups(changed_keys)
         self._clear_model_values()
         self._sync_yx_sim_widgets()
@@ -1413,8 +1417,25 @@ class MainWindow(QMainWindow):
         )
         for note in notes:
             self._log("WARN", note)
+        self._apply_yc_overrides(group_key)
         self._apply_yx_overrides(group_key)
         return updated
+
+    def _apply_yc_overrides(
+        self, group_key: tuple[int, int] | None = None
+    ) -> None:
+        """应用用户在表格里手动改过的遥测原始值覆盖，避免被模型查询刷新冲掉。"""
+        if not self._yc_manual:
+            return
+        for group in self.device.groups.values():
+            if group_key is not None and group.key != group_key:
+                continue
+            for point in group.points:
+                if point.kind != "YC":
+                    continue
+                data = self._yc_manual.get(point_key(point))
+                if data is not None and len(data) == point.inf:
+                    self._write_point_bytes(group, point, data)
 
     def _apply_yx_overrides(
         self, group_key: tuple[int, int] | None = None
@@ -1697,8 +1718,9 @@ class MainWindow(QMainWindow):
         self._refresh_xml_name_label()
 
     def _reset_yx_state_for_switch(self) -> None:
-        """切换 XML / 协议前清空遥信残留：释放手动指定并复位电池模型。"""
+        """切换 XML / 协议前清空手动状态残留并复位电池模型。"""
         self._clear_yx_overrides()
+        self._yc_manual.clear()
         self.battery_model.reset()
         self._battery_last_alarms = {}
         self._battery_last_state = ""
@@ -2029,7 +2051,14 @@ class MainWindow(QMainWindow):
         if kind not in CATEGORY_ORDER:
             return
         self.category = kind
+        self._update_modbus_format_visibility()
         self._populate_category(kind)
+
+    def _update_modbus_format_visibility(self) -> None:
+        """FC01 状态格式只对 Modbus 的遥信分类有意义，其它分类隐藏。"""
+        show = self.protocol_mode == "modbus" and self.category == "YX"
+        self.modbus_format_label.setVisible(show)
+        self.modbus_word_combo.setVisible(show)
 
     def _collect_category_rows(self, kind: str) -> list[tuple]:
         rows: list[tuple] = []
@@ -2045,18 +2074,55 @@ class MainWindow(QMainWindow):
         header = self.table.horizontalHeader()
         header.setStretchLastSection(True)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setMinimumSectionSize(56)
         if len(headers) == 9:
-            widths = [65, 150, 50, 45, 110, 80, 55, 80]
+            widths = [80, 150, 56, 52, 110, 80, 60, 80]
         elif len(headers) == 7:
-            widths = [65, 170, 55, 45, 75, 90]
+            widths = [80, 220, 68, 68, 112, 104]
+        elif len(headers) == 6 and headers[3] == "最后结果":
+            # Modbus 遥控 6 列：不能与 6 列遥信共用“字节/位”那套窄宽度
+            widths = [90, 230, 80, 112, 104]
         elif len(headers) == 6:
-            widths = [65, 170, 55, 45, 90]
+            widths = [80, 180, 60, 56, 80]
         elif len(headers) == 4:
-            widths = [90, 220, 60]
+            widths = [90, 220, 70]
         else:
             widths = []
-        for index, width in enumerate(widths):
-            self.table.setColumnWidth(index, width)
+        metrics = header.fontMetrics()
+        for index in range(len(headers)):
+            base_width = widths[index] if index < len(widths) else 90
+            label = headers[index]
+            min_width = metrics.horizontalAdvance(label) + 28
+            self.table.setColumnWidth(index, max(base_width, min_width))
+
+    def _fit_yk_columns(self) -> None:
+        """遥控表非末尾列只放大不缩小，确保表头/名称/结果/时间完整显示。"""
+        header = self.table.horizontalHeader()
+        metrics = header.fontMetrics()
+        for col in range(self.table.columnCount() - 1):
+            hdr_item = self.table.horizontalHeaderItem(col)
+            label = hdr_item.text() if hdr_item else ""
+            needed = max(metrics.horizontalAdvance(label) + 28, 60)
+            for row in range(self.table.rowCount()):
+                item = self.table.item(row, col)
+                if (
+                    item is None
+                    or not item.text()
+                    or self.table.rowSpan(row, col) > 1
+                ):
+                    continue
+                item_need = (
+                    QFontMetrics(item.font()).horizontalAdvance(item.text())
+                    + 26
+                )
+                needed = max(needed, item_need)
+            if label == "最后结果":
+                needed = max(needed, 120)
+            elif label in ("最后时间", "功能码", "子类型"):
+                needed = max(needed, 80)
+            self.table.setColumnWidth(
+                col, max(self.table.columnWidth(col), needed)
+            )
 
     @staticmethod
     def _make_item(text: str, editable: bool = False) -> QTableWidgetItem:
@@ -2208,6 +2274,7 @@ class MainWindow(QMainWindow):
                     row, 4, self._make_item(reg.last_time or "-")
                 )
                 self.table.setItem(row, 5, self._make_item(""))
+            self._fit_yk_columns()
 
         self.table.blockSignals(False)
         self._apply_point_filter()
@@ -2271,6 +2338,7 @@ class MainWindow(QMainWindow):
                         f"ID={point.ied_dot}" if point.ied_dot else ""
                     ),
                 )
+            self._fit_yk_columns()
         elif kind == "YX":
             headers = ["组", "名称", "字节", "位", "值", "说明"]
             self._style_table(headers)
@@ -2370,19 +2438,10 @@ class MainWindow(QMainWindow):
             raw_dec = "-"
         engineering = f"{engineering_value:g}" if show_decimal else "-"
 
-        note_parts = []
-        description = fmt.describe()
-        if description:
-            note_parts.append(description)
-        if point.ied_dot:
-            note_parts.append(f"ID={point.ied_dot}")
-        if point.kind == "FIX" and point.value_type:
-            note_parts.append(f"ValueType={point.value_type}")
+        note = self._build_numeric_note(point, fmt)
 
         coefficient_editable = (
-            point.kind == "FIX"
-            and fmt.code == "auto"
-            and fmt.scale is None
+            point.kind == "FIX" and fmt.code == "auto"
         )
 
         self.table.setItem(
@@ -2403,7 +2462,20 @@ class MainWindow(QMainWindow):
         self.table.setItem(
             row, 7, self._make_item(engineering, editable=show_decimal)
         )
-        self.table.setItem(row, 8, self._make_item(" | ".join(note_parts)))
+        self.table.setItem(row, 8, self._make_item(note))
+
+    def _build_numeric_note(self, point: Point, fmt: PointFormat) -> str:
+        note_parts: list[str] = []
+        description = fmt.describe()
+        if description:
+            note_parts.append(description)
+        if point.ied_dot:
+            note_parts.append(f"ID={point.ied_dot}")
+        if point.kind == "FIX" and point.value_type:
+            note_parts.append(f"ValueType={point.value_type}")
+        if point.kind == "YC" and point_key(point) in self._yc_manual:
+            note_parts.append("手动覆盖")
+        return " | ".join(note_parts)
 
     # ----------------------------------------------------------- value edits
 
@@ -2528,6 +2600,9 @@ class MainWindow(QMainWindow):
             self.table.item(row, 7).setText(
                 f"{engineering_value:g}" if 0 < point.inf <= 4 else "-"
             )
+            note_item = self.table.item(row, 8)
+            if note_item is not None:
+                note_item.setText(self._build_numeric_note(point, fmt))
         finally:
             self.table.blockSignals(False)
             self._updating = False
@@ -2635,11 +2710,7 @@ class MainWindow(QMainWindow):
                 self._refresh_numeric_row(group, point, row)
                 return
         elif column == 6:
-            if not (
-                point.kind == "FIX"
-                and fmt.code == "auto"
-                and fmt.scale is None
-            ):
+            if not (point.kind == "FIX" and fmt.code == "auto"):
                 return
             try:
                 value = float(item.text().strip())
@@ -2647,11 +2718,22 @@ class MainWindow(QMainWindow):
                 self._log("ERR", f"系数必须是数字: {item.text()}")
                 self._refresh_numeric_row(group, point, row)
                 return
-            if value == 0:
-                self._log("ERR", "系数不能为 0")
+            if value == 0 or not math.isfinite(value):
+                self._log("ERR", "系数必须是非零有限数字")
                 self._refresh_numeric_row(group, point, row)
                 return
-            point.factor = value
+            # 与“点格式...”对话框统一存 PointFormat.scale 并持久化到 sidecar，
+            # 不直接改内存里的 point.factor，避免两条存储路径互相覆盖。
+            scale = None if abs(value - point.factor) < 1e-12 else value
+            self._formats[point_key(point)] = PointFormat(
+                code=fmt.code, offset=fmt.offset, scale=scale
+            )
+            try:
+                save_formats(
+                    self.formats_path, self._xml_stem, self._formats
+                )
+            except OSError as exc:
+                self._log("ERR", f"保存点格式失败: {exc}")
             self._refresh_numeric_row(group, point, row)
             return
         elif column == 7:
@@ -2668,9 +2750,14 @@ class MainWindow(QMainWindow):
         else:
             return
 
+        if point.kind == "YC" and column in (4, 5, 7):
+            self._yc_manual[point_key(point)] = self._read_point_bytes(
+                group, point
+            )
         self._refresh_numeric_row(group, point, row)
 
     def _reset_data(self) -> None:
+        self._yc_manual.clear()
         if self.protocol_mode == "modbus":
             if not (self.modbus_model.holding or self.modbus_model.coils):
                 return

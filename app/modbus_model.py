@@ -61,6 +61,20 @@ CONFIG_DEFAULTS: dict[int, int] = {
     0x5009: 0,  # 内阻测试间隔 天
 }
 
+# 上海规格/转发表系数（原始值 -> 工程值）。XML FixValDefine 的 Transcoe 固定为 1，
+# 不承载这些寄存器的实际倍率，因此不使用 XML Transcoe 而按规格固定系数换算。
+CONFIG_FACTORS: dict[int, float] = {
+    0x5001: 1.0,   # 从站地址 1..247
+    0x5002: 1.0,   # 电池容量 Ah
+    0x5003: 0.01,  # 活化截止电压：2300 -> 23.00 V
+    0x5004: 1.0,   # 电池容量衰减报警：原始值即 %
+    0x5005: 0.01,  # 内阻告警值：10000 -> 100.00 mΩ
+    0x5006: 1.0,   # 自动活化间隔：天
+    0x5007: 1.0,   # 均充间隔：天
+    0x5008: 1.0,   # 切换间隔：天
+    0x5009: 1.0,   # 内阻测试间隔：天
+}
+
 # 电池模型真正驱动的状态线圈：地址 -> 模型快照字段。
 # 其余状态位（含 0x0001 电池组1工作状态）默认保持 0/当前值，不由模型强制写成“合”。
 MODEL_STATUS_COILS: dict[int, str] = {
@@ -155,7 +169,7 @@ class ModbusModel:
                             name,
                             kind="FIX",
                             category=category,
-                            factor=factor,
+                            factor=CONFIG_FACTORS.get(address, factor),
                             access="R",
                         )
                     continue
@@ -230,8 +244,9 @@ class ModbusModel:
                 if address <= 0:
                     continue
                 name = (el.get("Name") or "").strip()
-                factor = config_factors.get(
-                    address, self._float_attr(el, "Transcoe", 1.0)
+                # 配置寄存器系数取规格/转发表系数，不使用 XML Transcoe（恒为 1）
+                factor = CONFIG_FACTORS.get(
+                    address, config_factors.get(address, 1.0)
                 )
                 access = parse_access(el.get("DataReference") or "")
                 if access == "W":

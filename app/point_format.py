@@ -89,7 +89,10 @@ class PointFormat:
             return b""
         code = self.resolved_code(length)
         if code == "raw":
-            return int(round(value)).to_bytes(length, "big")
+            raw_int = int(round(value))
+            if not 0 <= raw_int < (1 << (8 * length)):
+                raise OverflowError(f"原始值 {raw_int} 超出 {length} 字节范围")
+            return raw_int.to_bytes(length, "big")
         info = _STRUCT.get(code)
         if info is None or info[1] != length or code == "auto":
             return int(round(value)).to_bytes(length, "big")
@@ -105,10 +108,13 @@ class PointFormat:
         scaled = (value - self.offset) / scale
         try:
             return self.encode_raw(scaled, length)
-        except (struct.error, OverflowError):
-            # XML 系数可能和字段宽度不一致，例如 1 字节电量配 0.01 系数：
-            # 100% 会算成 10000，放不进 0~255。原值本身能放下时按原值写入。
-            return self.encode_raw(value - self.offset, length)
+        except (struct.error, OverflowError, ValueError) as exc:
+            # 不再回退按原值写入：否则 decode_eng 会再乘一次系数，
+            # 导致写入字节、界面显示与主站读数三者不一致。
+            raise ValueError(
+                f"工程值 {value:g} 按系数 {scale:g} 换算原始值为 {scaled:g}，"
+                f"超出 {length} 字节字段可表示范围"
+            ) from exc
 
     def describe(self) -> str:
         if self.code == "auto" and self.offset == 0 and self.scale is None:

@@ -94,6 +94,8 @@ build_exe.bat
   - `W` 只写定值已取消支持；`DeviceModel.load_xml()` 直接跳过，记录到 `skipped_write_only`
 - `0x1B01` 当前 WTJND XML 只有 3 个定值点时返回 6 字节；不要人为补“电池剩余容量”字段。XML 真有第 4 行时才按 8 字节返回。
 - `protocol_defaults.py` 的型号默认值来自规格书，不来自实物抓包。
+- 点格式系数统一存 `PointFormat.scale`（表格第 6 列与“点格式...”对话框都写 `_formats` 并持久化到 `point_formats.json`，不改 XML 解析出的 `point.factor`）；`encode_eng` 换算超字段范围时抛 `ValueError`，由调用方提示并保持原数据，**不再回退按原值写入**。
+- 电池模型角色匹配：遥信按 `SIGNAL_ROLE_NAMES` 去空格完整名称精确匹配（`远程活化状态` / `自动活化状态` 不映射为模型 `activation`）；含“告警值 / 阈值”的 YC 不映射为实测角色（如 `操作电压告警值`）。不做跨型号内部物理联动（XML 无法表达各型号内部影响关系）。
 
 ## 6. Modbus-RTU（上海版）
 
@@ -114,6 +116,8 @@ build_exe.bat
   - `ControlDefine.IEDDot` → 命令线圈地址
   - `FixValDefine/SetPointDefine.IEDDot` → 配置寄存器地址
 - 默认配置：地址 `0x15`、容量 12Ah、活化截止 23.00V、容量衰减报警 0%、内阻告警 100.00mΩ、自动活化 180 天、均充 30 天、切换 20 天。
+- 配置寄存器 `0x5001–0x5009` 系数取自代码内 `CONFIG_FACTORS`（规格/转发表口径：`0x5003` 0.01 V、`0x5005` 0.01 mΩ，其余 1），**不使用 XML `Transcoe`**（XML 里恒为 1，真正系数在转发表处理）。`0x5003` 工程值即伏特值直接驱动模型 `cutoff`。
+- `状态格式` 下拉框只在 Modbus 的“遥信”分类显示（FC01 字格式协议行为本身未改）。
 - FC01 状态格式支持两种，UI 必须用容易理解的描述：
   - `16位字（每16位合成一个字，高字节在前）`（默认，匹配上海版规格书示例）
   - `标准线圈位（按位打包，低位在前）`
@@ -132,7 +136,9 @@ build_exe.bat
 - 数据类型列表选中项用浅灰圆角底 `#E7E7ED` + 深色粗体字（不要蓝底，否则彩色图标看不清）。
 - 顶部表单标签用 `_field_label()` 固定宽度，剩余空间放最右 `addStretch(1)`，避免“协议:”等标签被拉伸导致文字与下拉框间距过大。
 - 辅助文字统一深色 `#3A3A3C`、字号不小于 9pt（TX 蓝色 `#0062CC`、RX 红色 `#D70015`），避免字色过淡看不清。
+- 表格 `QTableWidget::item` **不要设 padding**（否则 Qt 会把行内编辑器按 padding 内缩导致右移/下移）；行内编辑器样式统一写在 `QTableWidget QLineEdit`（`min-height: 0` 等），保证编辑器与 `visualRect` 像素级重合。遥控（YK）表列宽用 `_fit_yk_columns()`（按表头/单元格字体计算，只放大不缩小，`最后结果` 下限 120px），不能复用 6 列遥信的“字节/位”窄宽度。
 - 电池模型卡片只保留“参数...”入口；已移除“交流供电、A/B/C 相失电”复选框和 SOC/电压/状态标签，不要恢复。
+- EB90 表格手动改遥测（列 4/5/7）记入 `_yc_manual` 保持覆盖，模型轮询写入后由 `_apply_yc_overrides` 重放，说明列标 `手动覆盖`；切换 XML/协议、菜单“重置数据”或保存电池参数对话框后清空交回模型。只读遥信规则不变；不加“清除手动覆盖”按钮。
 - 切换 XML、重载 XML 或切换协议时必须清空遥信覆盖/基础值并 `battery_model.reset()`，防止旧表状态残留到新表。
 - 右侧：EB90 风格表格；Modbus 的遥测/定值同样使用 9 列 `组/名称/偏移/长度/原始值(HEX)/原始值/系数/工程值/说明`，遥信/遥控按各自列显示。
 - Modbus 表格不显示“读写”列；EB90 的 `Access=` 说明也已移除。
@@ -152,7 +158,8 @@ build_exe.bat
 .venv\Scripts\python.exe selftest.py
 ```
 
-- 现有测试覆盖 EB90、DataReference、只写定值忽略、Modbus 上海版、CRC/异常、电池映射。
+- 现有测试覆盖 EB90、DataReference、只写定值忽略、Modbus 上海版、CRC/异常、电池映射，以及重同步/超时、点值型号隔离、0x1A 点级权限、手动覆盖、角色精确匹配、规格系数与 UI 回归。
+- `selftest.py` 不依赖本机绝对路径：存在本机参考 XML 时用真实表测试，不存在时自动生成同结构内置合成 XML 到系统临时目录（退出自动清理），可在任意电脑直接运行；`FIX_XML_PATH` 不存在则 SKIP。
 - Git 仓库：`https://github.com/sjhm104/xml-driven-charger.git`，默认 `main`。
 - 未经用户要求，不要自行 commit/push，也不要代传 GitHub Release 附件。
 - GitHub 443 不稳定；需要时可用 `git -c http.curloptResolve=github.com:443:140.82.114.3 ...`。

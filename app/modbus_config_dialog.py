@@ -50,6 +50,7 @@ class ModbusConfigDialog(QDialog):
         self.table.setHorizontalHeaderLabels(["名称", "配置值"])
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(30)
         self.table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
         )

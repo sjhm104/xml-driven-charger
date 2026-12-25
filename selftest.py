@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import atexit
 import json
+import shutil
 import struct
 import tempfile
 
@@ -60,7 +62,182 @@ def check(condition: bool, message: str) -> None:
     print(f"  OK  {message}")
 
 
+def _write_eb90_fixture(path: Path) -> Path:
+    """无本机参考 XML 时生成同结构 EB90 测试表（10 组 / YC4 / YX19 / YK5 / FIX3）。"""
+    lines = [
+        '<?xml version="1.0" encoding="GB2312"?>',
+        "<IEDDefine>",
+    ]
+    measures = [
+        (1, 1, 0, 2, "电池电压", "0.001"),
+        (1, 1, 2, 2, "电容电压", "0.001"),
+        (1, 3, 0, 2, "最大放电时间", "1"),
+        (1, 3, 2, 2, "当前放电时长", "1"),
+    ]
+    lines.append(f'<MeasureDefine Count="{len(measures)}">')
+    for i, (g, e, fun, inf, name, factor) in enumerate(measures):
+        lines.append(
+            f'<MeasureDefine{i} GroupNo="{g}" EntryNo="{e}" FUN="{fun}" '
+            f'INF="{inf}" IEDDot="{i}" Name="{name}" Factor="{factor}" Enable="1"/>'
+        )
+    lines.append("</MeasureDefine>")
+
+    sig_byte0 = [
+        "A 相失电告警信号",
+        "B 相失电告警信号",
+        "C 相失电告警信号",
+        "活化状态信号",
+        "电池欠压告警信号",
+        "电池欠压切除信号",
+        "直流绝缘告警信号",
+        "电池容量故障告警信号",
+    ]
+    sigs: list[tuple[int, int, int, int, str]] = []
+    for g, e, fun, names in (
+        (1, 2, 0, sig_byte0),
+        (1, 4, 0, sig_byte0),
+        (1, 4, 1, ["交流失电告警", "操作电压欠压告警信号", "后备电源运行状态"]),
+    ):
+        for bit, name in enumerate(names):
+            sigs.append((g, e, fun, bit, name))
+    lines.append(f'<SignalDefine Count="{len(sigs)}">')
+    for i, (g, e, fun, inf, name) in enumerate(sigs):
+        lines.append(
+            f'<SignalDefine{i} GroupNo="{g}" EntryNo="{e}" FUN="{fun}" '
+            f'INF="{inf}" IEDDot="{i}" Name="{name}" Enable="1"/>'
+        )
+    lines.append("</SignalDefine>")
+
+    ctrls = [
+        (2, 1, "活化启动"),
+        (2, 2, "活化停止"),
+        (2, 3, "停止电池放电操作"),
+        (2, 4, "绝缘电阻测试启动"),
+        (26, 12, "恢复出厂设置"),
+    ]
+    lines.append(f'<ControlDefine Count="{len(ctrls)}">')
+    for i, (g, e, name) in enumerate(ctrls):
+        lines.append(
+            f'<ControlDefine{i} GroupNo="{g}" EntryNo="{e}" FUN="4096" '
+            f'INF="4096" IEDDot="{i}" Name="{name}" Enable="1"/>'
+        )
+    lines.append("</ControlDefine>")
+
+    fixes = [
+        ("电池容量", "4"),
+        ("活化放电截止电压", "6"),
+        ("电池剩余报警容量", "4"),
+    ]
+    lines.append('<FixValDefine Count="3">')
+    for i, (name, vt) in enumerate(fixes):
+        lines.append(
+            f'<FixValDefine{i} GroupNo="27" EntryNo="1" FUN="{i * 2}" INF="2" '
+            f'IEDDot="{i}" Transcoe="1.000000" ValueType="{vt}" '
+            f'Name="{name}" Enable="1"/>'
+        )
+    lines.append("</FixValDefine>")
+    lines.append("</IEDDefine>")
+    path.write_text("\n".join(lines), encoding="gb18030")
+    return path
+
+
+def _write_modbus_fixture(path: Path) -> Path:
+    """无上海版 XML 时生成同结构 Modbus 测试表（30 保持 + 32 状态 + 7 命令）。"""
+    lines = [
+        '<?xml version="1.0" encoding="GB2312"?>',
+        "<IEDDefine>",
+    ]
+    measures: list[tuple[int, str, str]] = []
+    names_2000 = [
+        "电池组1电压", "电池组2电压", "操作电压", "电池充电电流", "电池放电电流",
+        "当前电池活化时长", "电池组1距离下次活化", "电池组2距离下次活化",
+        "距离下次内阻测试时间", "距离下次均充时间", "距离电池切换时间",
+    ]
+    for i, name in enumerate(names_2000):
+        measures.append((0x2001 + i, name, "0.001" if i < 5 else "1"))
+    names_4000 = [
+        "电池组1活化次数", "电池组2活化次数", "电池组1最长活化时间",
+        "电池组2最长活化时间", "电池组1上次活化时间", "电池组2上次活化时间",
+        "电池组1当前内阻值", "电池组2当前内阻值", "电池组1剩余容量",
+        "电池组2剩余容量",
+    ]
+    for i, name in enumerate(names_4000):
+        measures.append((0x4001 + i, name, "0.01" if i >= 6 else "1"))
+
+    lines.append(f'<MeasureDefine Count="{len(measures)}">')
+    for i, (addr, name, factor) in enumerate(measures):
+        lines.append(
+            f'<MeasureDefine{i} GroupNo="{addr}" EntryNo="2" IEDDot="1" '
+            f'Name="{name}" Factor="{factor}" Enable="1"/>'
+        )
+    lines.append("</MeasureDefine>")
+
+    special_names = {
+        3: "电池组1欠压告警",
+        13: "电池组1容量告警",
+        17: "交流失电告警信号",
+        18: "活化状态信号",
+    }
+    lines.append('<SignalDefine Count="32">')
+    for idx in range(32):
+        addr = idx + 1
+        group_no = 1 if idx < 16 else 17
+        entry_no = idx if idx < 16 else idx - 16
+        name = special_names.get(addr, f"状态{addr}")
+        lines.append(
+            f'<SignalDefine{idx} GroupNo="{group_no}" EntryNo="{entry_no}" '
+            f'Name="{name}" Enable="1"/>'
+        )
+    lines.append("</SignalDefine>")
+
+    cmd_names = [
+        "活化启动", "活化停止", "放电停止", "清除活化数据",
+        "一键清除数据", "启动内阻测试", "启动电池组切换",
+    ]
+    lines.append('<ControlDefine Count="7">')
+    for i, name in enumerate(cmd_names):
+        lines.append(
+            f'<ControlDefine{i} IEDDot="{0x6001 + i}" Name="{name}" Enable="1"/>'
+        )
+    lines.append("</ControlDefine>")
+
+    cfg_names = [
+        "从机地址", "电池容量", "活化截止电压", "电池容量衰减报警",
+        "内阻告警值", "自动活化间隔天数", "均充间隔天数", "切换间隔天数",
+        "内阻测试间隔时间",
+    ]
+    lines.append('<FixValDefine Count="9">')
+    for i, name in enumerate(cfg_names):
+        lines.append(
+            f'<FixValDefine{i} IEDDot="{0x5001 + i}" Transcoe="1.000000" '
+            f'Name="{name}" Enable="1"/>'
+        )
+    lines.append("</FixValDefine>")
+    lines.append("</IEDDefine>")
+    path.write_text("\n".join(lines), encoding="gb18030")
+    return path
+
+
 def main() -> int:
+    global XML_PATH, MODBUS_XML_PATH
+    fixture_dir = Path(tempfile.mkdtemp(prefix="chargersim_selftest_"))
+    atexit.register(shutil.rmtree, fixture_dir, True)
+    using_real_eb = XML_PATH.exists()
+    using_real_mb = MODBUS_XML_PATH.exists()
+    if not using_real_eb:
+        XML_PATH = _write_eb90_fixture(
+            fixture_dir / "EB90_FALLBACK.xml"
+        )
+    if not using_real_mb:
+        MODBUS_XML_PATH = _write_modbus_fixture(
+            fixture_dir / "MB_FALLBACK.xml"
+        )
+    print(
+        "  测试 XML 来源: EB90="
+        + ("本机参考表" if using_real_eb else "内置合成表")
+        + " | Modbus="
+        + ("本机参考表" if using_real_mb else "内置合成表")
+    )
     print("== 加载模型 ==")
     check(XML_PATH.exists(), f"XML 存在: {XML_PATH}")
     device = DeviceModel()
@@ -286,9 +463,21 @@ def main() -> int:
         fmt.decode_raw(parse_hex("00 00 00 00 00 00 00 64")) == 100,
         "auto 8 字节按原始大端",
     )
+    try:
+        fmt.encode_eng(100.0, 1, 0.01)
+    except ValueError:
+        overflow_rejected = True
+    else:
+        overflow_rejected = False
     check(
-        fmt.encode_eng(100.0, 1, 0.01) == parse_hex("64"),
-        "1 字节电量系数过大时回退原始值",
+        overflow_rejected,
+        "系数与字段宽度冲突（1 字节写 10000）时明确报错而不回退写错误值",
+    )
+    roundtrip_fmt = PointFormat("u16be")
+    raw_rt = roundtrip_fmt.encode_eng(23.5, 2, 0.01)
+    check(
+        abs(roundtrip_fmt.decode_eng(raw_rt, 0.01) - 23.5) < 1e-6,
+        "encode_eng 与 decode_eng 往返一致（23.5V / 0.01 系数）",
     )
 
     point = Point("YC", "温度", 1, 17, 0, 2)
@@ -391,6 +580,18 @@ def main() -> int:
         role_for_point(Point("YX", "操作电压欠压告警信号", 1, 4, 1, 0))
         is None,
         "操作电压欠压告警不误判为遥测",
+    )
+    check(
+        role_for_point(Point("YX", "远程活化状态", 1, 2, 0, 1)) is None
+        and role_for_point(Point("YX", "自动活化状态", 1, 2, 1, 2)) is None
+        and role_for_point(Point("YX", "寿命监测状态信号", 1, 2, 0, 3))
+        == "activation",
+        "遥信角色精确匹配：远程/自动活化不混作模型活化，寿命监测仍映射",
+    )
+    check(
+        role_for_point(Point("YC", "操作电压告警值", 1, 3, 0, 2)) is None
+        and role_for_point(Point("YC", "温度阈值", 1, 3, 2, 2)) is None,
+        "阈值/告警设定值 YC 不映射为实测角色",
     )
 
     model.reset()
@@ -549,6 +750,13 @@ def main() -> int:
         and mb_model.find_holding(0x5002).value == 12
         and mb_model.find_holding(0x5003).value == 2300,
         "配置默认值：地址 0x15 / 容量 12Ah / 截止 23.00V",
+    )
+    check(
+        mb_model.find_holding(0x5003).factor == 0.01
+        and mb_model.find_holding(0x5003).engineering == 23.0
+        and mb_model.find_holding(0x5005).factor == 0.01
+        and mb_model.find_holding(0x5005).engineering == 100.0,
+        "配置寄存器按规格系数换算（0x5003=23.00V，0x5005=100.00mΩ），不取 XML Transcoe",
     )
 
     mb_engine = ModbusEngine(mb_model)
@@ -892,6 +1100,7 @@ def run_gui_selftest(check) -> bool:
         t.stop()
     temp_cfg_dir = tempfile.TemporaryDirectory()
     win.battery_config_path = Path(temp_cfg_dir.name) / "battery_config.json"
+    win.formats_path = Path(temp_cfg_dir.name) / "point_formats.json"
     try:
         from PySide6.QtWidgets import QLabel
 
@@ -1214,9 +1423,58 @@ def run_gui_selftest(check) -> bool:
             "重载 Modbus XML 后线圈/手动指定/复选框无残留",
         )
 
+        # Modbus 规格系数修复后的模型截止电压与活化状态
+        win._load_modbus_xml_path(str(MODBUS_XML_PATH))
+        win.battery_model.start_activation()
+        win.battery_model.tick(1.0)
+        activation_ok = win.battery_model.activation
+        win.battery_model.stop_activation()
+        check(
+            abs(win.battery_model.config.cutoff - 23.0) < 1e-6
+            and activation_ok,
+            "Modbus 加载后 cutoff=23.00V，模型活化启动后不被误欠压取消",
+        )
+        write_cutoff = ModbusCodec.build(
+            0x15, 6, bytes.fromhex("50 03 09 2E")  # 2350 -> 23.50V
+        )
+        win._handle_modbus_frame(
+            ModbusCodec.extract(bytearray(write_cutoff))[0]
+        )
+        check(
+            abs(win.battery_model.config.cutoff - 23.5) < 1e-6
+            and abs(win.modbus_model.holding[0x5003].engineering - 23.5)
+            < 1e-6,
+            "DTU 写 0x5003=2350 后模型与界面工程值均为 23.50V",
+        )
+
+        # 状态格式下拉框只在 Modbus 遥信分类显示
+        def select_category(kind: str) -> None:
+            for i in range(win.category_list.count()):
+                item = win.category_list.item(i)
+                if item.data(0x0100) == kind:
+                    win.category_list.setCurrentRow(i)
+                    break
+            app.processEvents()
+
+        select_category("YX")
+        fmt_on_yx = (
+            not win.modbus_word_combo.isHidden()
+            and not win.modbus_format_label.isHidden()
+        )
+        select_category("YC")
+        fmt_hidden_yc = (
+            win.modbus_word_combo.isHidden()
+            and win.modbus_format_label.isHidden()
+        )
+        select_category("FIX")
+        fmt_hidden_fix = win.modbus_word_combo.isHidden()
+        check(
+            fmt_on_yx and fmt_hidden_yc and fmt_hidden_fix,
+            "FC01 状态格式控件只在 Modbus 遥信分类显示，遥测/定值页隐藏",
+        )
+
         # 窗口可见且当前表格有 Modbus 行时切回 EB90，不得因行规格混用崩溃
-        win.category = "YX"
-        win._populate_category("YX")
+        select_category("YX")
         win.show()
         app.processEvents()
         win.protocol_combo.setCurrentIndex(win.protocol_combo.findData("eb90"))
@@ -1224,8 +1482,9 @@ def run_gui_selftest(check) -> bool:
         check(
             win.protocol_mode == "eb90"
             and not win.device.groups
-            and all(not cb.isChecked() for cb in win.yx_checkboxes.values()),
-            "窗口可见且有 Modbus 行时切回 EB90 不崩溃且无残留勾选",
+            and all(not cb.isChecked() for cb in win.yx_checkboxes.values())
+            and win.modbus_word_combo.isHidden(),
+            "窗口可见且有 Modbus 行时切回 EB90 不崩溃、无残留且隐藏状态格式框",
         )
         win.hide()
 
@@ -1315,10 +1574,180 @@ def run_gui_selftest(check) -> bool:
                 "主窗口切换 XML 不套用其他型号点值，切回原型号又恢复本型号配置",
             )
 
-        # 对话框可正常构建
+        # EB90 遥测表格手动值支持覆盖保持，不被模型轮询冲掉
+        win._load_xml_path(str(XML_PATH))
+        win.battery_model.config.point_values = {}
+        win._reset_model_protocol_settings()
+        win.battery_model.reset()
+        win.category = "YC"
+        win._populate_category("YC")
+        yc_row = next(
+            i
+            for i, spec in enumerate(win._row_specs)
+            if spec[2].group_no == 1
+            and spec[2].entry_no == 1
+            and spec[2].fun == 0
+        )
+        hex_item = win.table.item(yc_row, 4)
+        hex_item.setText("17 70")
+        manual_saved = win._yc_manual.get(yc_key) == parse_hex("17 70")
+        note_shown = "手动覆盖" in (win.table.item(yc_row, 8).text() or "")
+        win._apply_battery_snapshot((1, 1))
+        win._refresh_current_values()
+        after_poll_manual = (
+            win._read_point_bytes(win.device.find(1, 1), yc_point)
+            == parse_hex("17 70")
+            and win.table.item(yc_row, 4).text() == "17 70"
+        )
+        win._reset_data()
+        win.battery_model.reset()
+        win._apply_battery_snapshot((1, 1))
+        after_clear_manual = (
+            win._yc_manual == {}
+            and win._read_point_bytes(win.device.find(1, 1), yc_point)
+            != parse_hex("17 70")
+        )
+        check(
+            manual_saved and note_shown and after_poll_manual and after_clear_manual,
+            "EB90 手动改遥测写入覆盖保持且说明标注手动覆盖，重置后交回模型刷新",
+        )
+
+        # 第 6 列系数统一存 PointFormat.scale、可重复编辑并持久化到点格式 sidecar
+        win._load_xml_path(str(XML_PATH))
+        g_fix = win.device.find(0x1B, 0x01)
+        assert g_fix is not None
+        win._apply_protocol_defaults_to_group(g_fix)
+        g_fix.read_seen = True
+        win.category = "FIX"
+        win._populate_category("FIX")
+        fix_row = next(
+            i for i, spec in enumerate(win._row_specs)
+            if spec[2].name == "电池容量"
+        )
+        p_fix = win._row_specs[fix_row][2]
+        orig_factor = p_fix.factor
+        key_fix = point_key(p_fix)
+        item6 = win.table.item(fix_row, 6)
+        editable_flag = bool(item6.flags() & Qt.ItemFlag.ItemIsEditable)
+        item6.setText("0.5")
+        first_scale = win._format_for(p_fix).scale
+        item6.setText("0.25")
+        second_scale = win._format_for(p_fix).scale
+        saved_formats = load_formats(win.formats_path, win._xml_stem)
+        disk_scale = saved_formats.get(key_fix)
+        disk_scale = disk_scale.scale if disk_scale else None
+        win._load_xml_path(str(XML_PATH))
+        reload_scale = win._format_for(p_fix).scale
+        check(
+            editable_flag
+            and first_scale == 0.5
+            and second_scale == 0.25
+            and disk_scale == 0.25
+            and reload_scale == 0.25
+            and p_fix.factor == orig_factor,
+            "第 6 列系数写入 PointFormat.scale 持久化、可连续编辑且不污染 XML 默认系数",
+        )
+
+        # 遥控表（EB90 和 Modbus）表头与结果列完整显示不截断
+        from PySide6.QtGui import QFontMetrics
+        from PySide6.QtWidgets import QAbstractItemDelegate, QLineEdit
+
+        def yk_columns_fit(tag: str) -> bool:
+            for col in range(win.table.columnCount() - 1):
+                hdr_item = win.table.horizontalHeaderItem(col)
+                if hdr_item is None:
+                    continue
+                w = win.table.columnWidth(col)
+                if QFontMetrics(hdr_item.font()).horizontalAdvance(hdr_item.text()) + 22 > w:
+                    return False
+                for r in range(win.table.rowCount()):
+                    it = win.table.item(r, col)
+                    if it is not None and it.text() and it.column() == col:
+                        if win.table.rowSpan(r, col) > 1:
+                            continue
+                        if QFontMetrics(it.font()).horizontalAdvance(it.text()) + 18 > w:
+                            return False
+            return True
+
+        win.protocol_mode = "eb90"
+        win._load_xml_path(str(XML_PATH))
+        for g in win.device.groups.values():
+            if g.kind == "YK":
+                g.last_result = 0x81
+                g.last_time = "12:34:56"
+        win.category = "YK"
+        win._populate_category("YK")
+        eb_yk_ok = yk_columns_fit("eb") and win.table.horizontalScrollBar().maximum() == 0
+
+        win.protocol_combo.setCurrentIndex(win.protocol_combo.findData("modbus"))
+        win._load_modbus_xml_path(str(MODBUS_XML_PATH))
+        for reg in win.modbus_model.coils.values():
+            if reg.category == "遥控":
+                reg.last_result = 0x81
+                reg.last_time = "12:34:56"
+        win.category = "YK"
+        win._populate_category("YK")
+        mb_yk_ok = yk_columns_fit("mb") and win.table.horizontalScrollBar().maximum() == 0
+        check(
+            eb_yk_ok and mb_yk_ok,
+            "EB90 和 Modbus 遥控表头、失败(0x81)结果与时间均完整显示无需横向滚动",
+        )
+        win.protocol_combo.setCurrentIndex(win.protocol_combo.findData("eb90"))
+        win._load_xml_path(str(XML_PATH))
+
+        # 电池参数 / Modbus 参数 / 主表行内编辑器与单元格几何完全对齐（不右移下移）
+        if not (win.modbus_model.holding or win.modbus_model.coils):
+            win.modbus_model.load_xml(str(MODBUS_XML_PATH))
         bdlg = BatteryConfigDialog(win, win.battery_model.config, win.device)
+        bdlg.show()
         mdlg = ModbusConfigDialog(win, win.modbus_model)
-        check(bdlg.ok_btn.property("accent") == "primary" and mdlg.table.columnCount() == 2, "参数对话框正常构建")
+        mdlg.show()
+        app.processEvents()
+
+        def editor_aligned(table) -> bool:
+            row = 0
+            col = 1 if table.columnCount() == 2 else 7
+            if table.columnCount() != 2:
+                item_obj = table.item(row, col)
+                # 主表定值未读不可编辑，先放到可编辑的遥测上测试
+                win.category = "YC"
+                win._populate_category("YC")
+                item_obj = win.table.item(0, 7)
+                row, col = 0, 7
+                table = win.table
+            idx = table.model().index(row, col)
+            table.setCurrentIndex(idx)
+            table.editItem(table.item(row, col))
+            app.processEvents()
+            r = table.visualRect(idx)
+            eds = [
+                ch for ch in table.viewport().children()
+                if isinstance(ch, QLineEdit) and ch.isVisible()
+            ]
+            ok = False
+            for ed in eds:
+                if (
+                    abs(ed.x() - r.x()) <= 1
+                    and abs(ed.y() - r.y()) <= 1
+                    and abs(ed.width() - r.width()) <= 1
+                    and abs(ed.height() - r.height()) <= 1
+                ):
+                    ok = True
+                table.closeEditor(ed, QAbstractItemDelegate.EndEditHint.NoHint)
+            app.processEvents()
+            return ok
+
+        bdlg_ok = editor_aligned(bdlg.table)
+        mdlg_ok = editor_aligned(mdlg.table)
+        win.show()
+        app.processEvents()
+        main_tbl_ok = editor_aligned(win.table)
+        win.hide()
+        app.processEvents()
+        check(
+            bdlg_ok and mdlg_ok and main_tbl_ok,
+            "电池参数、Modbus 参数与主表行内编辑器与单元格重合无偏移",
+        )
         bdlg.close()
         mdlg.close()
         return True

@@ -47,19 +47,28 @@ MEASURE_ROLES: list[tuple[str, tuple[str, ...]]] = [
     ("temperature", ("温度",)),
 ]
 
-# 遥信角色（只匹配 YX）
-SIGNAL_ROLES: list[tuple[str, tuple[str, ...]]] = [
-    ("phase_a_loss", ("A 相失电", "A相失电")),
-    ("phase_b_loss", ("B 相失电", "B相失电")),
-    ("phase_c_loss", ("C 相失电", "C相失电")),
-    ("ac_loss", ("交流失电",)),
-    ("activation", ("活化状态", "寿命监测状态")),
-    ("undervoltage", ("电池欠压告警",)),
-    ("cutoff", ("电池欠压切除",)),
-    ("insulation", ("直流绝缘",)),
-    ("capacity_fault", ("电池容量故障",)),
-    ("backup_running", ("后备电源运行状态",)),
-]
+# 遥信角色：按去除空格后的完整名称精确匹配，避免子串误伤
+# （例如“远程活化状态 / 自动活化状态”不能再一起被当成模型 activation）。
+SIGNAL_ROLE_NAMES: dict[str, frozenset[str]] = {
+    "phase_a_loss": frozenset({"A相失电", "A相失电告警", "A相失电告警信号"}),
+    "phase_b_loss": frozenset({"B相失电", "B相失电告警", "B相失电告警信号"}),
+    "phase_c_loss": frozenset({"C相失电", "C相失电告警", "C相失电告警信号"}),
+    "ac_loss": frozenset({"交流失电", "交流失电告警", "交流失电告警信号"}),
+    "activation": frozenset(
+        {"活化状态", "活化状态信号", "寿命监测状态", "寿命监测状态信号"}
+    ),
+    "undervoltage": frozenset({"电池欠压告警", "电池欠压告警信号"}),
+    "cutoff": frozenset({"电池欠压切除", "电池欠压切除信号"}),
+    "insulation": frozenset({"直流绝缘", "直流绝缘告警", "直流绝缘告警信号"}),
+    "capacity_fault": frozenset(
+        {"电池容量故障", "电池容量故障告警", "电池容量故障告警信号"}
+    ),
+    "backup_running": frozenset({"后备电源运行状态"}),
+}
+
+
+def _norm_name(name: str) -> str:
+    return (name or "").replace(" ", "").replace("　", "")
 
 
 def _match(name: str, keywords: tuple[str, ...]) -> bool:
@@ -69,11 +78,15 @@ def _match(name: str, keywords: tuple[str, ...]) -> bool:
 
 def role_for_point(point: Point) -> str | None:
     if point.kind == "YX":
-        for role, keywords in SIGNAL_ROLES:
-            if _match(point.name, keywords):
+        norm = _norm_name(point.name)
+        for role, aliases in SIGNAL_ROLE_NAMES.items():
+            if norm in aliases:
                 return role
         return None
     if point.kind in ("YC", "FIX"):
+        # 告警阈值/参数不是实测值，不能被模型快照当成电压/SOC等实测点覆盖
+        if any(word in point.name for word in ("告警值", "阈值")):
+            return None
         for role, keywords in MEASURE_ROLES:
             if _match(point.name, keywords):
                 return role
