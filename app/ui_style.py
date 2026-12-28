@@ -24,7 +24,9 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QLabel,
     QProxyStyle,
+    QSizePolicy,
     QStyle,
     QStyleFactory,
     QWidget,
@@ -65,6 +67,15 @@ def repolish(widget: QWidget) -> None:
         style.unpolish(widget)
         style.polish(widget)
     widget.update()
+
+
+def field_label(text: str) -> QLabel:
+    """表单标签固定宽度，不被拉伸撑出文字与输入框之间的大空隙。"""
+    label = QLabel(text)
+    label.setSizePolicy(
+        QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+    )
+    return label
 
 
 def _pixmap(width: int, height: int, draw, dpr: float = 1.0) -> QPixmap:

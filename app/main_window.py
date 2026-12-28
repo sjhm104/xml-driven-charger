@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QDateTime, QSettings, QIODevice, QTimer, QSize
-from PySide6.QtGui import QBrush, QColor, QFontMetrics, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtSerialPort import QSerialPort, QSerialPortInfo
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -17,14 +17,12 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
-    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -32,20 +30,27 @@ from PySide6.QtWidgets import (
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from app import exporters
 from app.battery_model import (
     BatteryModel,
     apply_point_values,
     apply_snapshot,
     load_battery_config,
-    role_for_point,
     save_battery_config,
 )
 from app.battery_config_dialog import BatteryConfigDialog
+from app.battery_profile import (
+    apply_model_setting,
+    battery_default_values,
+    clear_model_values,
+    reset_model_protocol_settings,
+    sync_model_from_group,
+    sync_model_from_point_values,
+)
 from app.device_model import (
     KIND_NAMES,
     DeviceModel,
@@ -54,33 +59,37 @@ from app.device_model import (
     format_hex,
     parse_hex,
 )
-from app.docx_export import write_lines_docx
 from app.frame_codec import Frame, FrameCodec
+from app.log_panel import LogPanel
 from app.point_format import PointFormat
 from app.point_format_dialog import PointFormatDialog
 from app.paths import app_root
 from app.point_format_store import load_formats, point_key, save_formats
+from app.point_view import (
+    numeric_display,
+    numeric_note,
+    read_point_bytes,
+    write_point_bytes,
+)
 from app.preset_store import apply_preset, load_preset, save_preset
 from app.protocol_engine import ProtocolEngine
 from app.protocol_defaults import (
     apply_group_defaults,
-    default_for_point,
     defaults_for_xml,
 )
 from app.modbus_codec import ModbusCodec, ModbusFrame
 from app.modbus_engine import ModbusEngine
 from app.modbus_model import ModbusModel, apply_modbus_snapshot
 from app.modbus_config_dialog import ModbusConfigDialog
+from app.table_helpers import fit_yk_columns, make_item, style_table
 from app.yx_sim import YxSimController
 from app.ui_style import (
-    AMBER,
-    BLUE_TX,
     RED,
     TEXT_SECONDARY,
     MacComboBox,
     apply_macos_theme,
     category_icons,
-    mono_font,
+    field_label,
     repolish,
 )
 from app.xml_validator import validate_device
@@ -114,7 +123,6 @@ class MainWindow(QMainWindow):
         self.protocol_mode = "eb90"
         self.modbus_model = ModbusModel()
         self.modbus_engine = ModbusEngine(self.modbus_model)
-        self._frame_records: list[dict] = []
 
         self.battery_config_path = self.data_dir / "battery_config.json"
         # 启动未加载 XML，不预载任何型号的点值覆盖，加载 XML 时按型号读取
@@ -180,12 +188,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _field_label(text: str) -> QLabel:
-        """表单标签固定宽度，不被拉伸撑出文字与输入框之间的大空隙。"""
-        label = QLabel(text)
-        label.setSizePolicy(
-            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
-        )
-        return label
+        return field_label(text)
 
     def _build_ui(self) -> None:
         # 顶部第一行：串口连接
@@ -442,68 +445,13 @@ class MainWindow(QMainWindow):
         detail_layout.addLayout(info_row)
         detail_layout.addWidget(self.table, 1)
 
-        # 底部：报文监视 / 运行日志 分开
-        self.bottom_tabs = QTabWidget()
-
-        frame_widget = QWidget()
-        frame_layout = QVBoxLayout(frame_widget)
-        frame_layout.setContentsMargins(10, 10, 10, 10)
-        frame_layout.setSpacing(6)
-        frame_header = QHBoxLayout()
-        frame_header.setSpacing(8)
-        legend = QLabel(
-            '<span style="color:#D70015; font-weight:bold;">RX</span>'
-            ' / '
-            f'<span style="color:{BLUE_TX}; font-weight:bold;">TX</span>'
-        )
-        frame_header.addWidget(legend)
-        frame_header.addStretch(1)
-        frame_header.addWidget(self._field_label("过滤:"))
-        self.frame_filter_edit = QLineEdit()
-        self.frame_filter_edit.setPlaceholderText("HEX")
-        self.frame_filter_edit.setFixedWidth(170)
-        self.frame_autoscroll_cb = QCheckBox("自动滚动")
-        self.frame_autoscroll_cb.setChecked(True)
-        self.export_frame_btn = QPushButton("导出...")
-        self.clear_frame_btn = QPushButton("清空")
-        frame_header.addWidget(self.frame_filter_edit)
-        frame_header.addWidget(self.frame_autoscroll_cb)
-        frame_header.addWidget(self.export_frame_btn)
-        frame_header.addWidget(self.clear_frame_btn)
-        self.frame_view = QPlainTextEdit()
-        self.frame_view.setReadOnly(True)
-        self.frame_view.setFont(mono_font(9))
-        self.frame_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.frame_view.document().setMaximumBlockCount(5000)
-        frame_layout.addLayout(frame_header)
-        frame_layout.addWidget(self.frame_view, 1)
-        self.bottom_tabs.addTab(frame_widget, "报文监视")
-
-        event_widget = QWidget()
-        event_layout = QVBoxLayout(event_widget)
-        event_layout.setContentsMargins(10, 10, 10, 10)
-        event_layout.setSpacing(6)
-        event_header = QHBoxLayout()
-        event_header.setSpacing(8)
-        event_header.addStretch(1)
-        self.event_autoscroll_cb = QCheckBox("自动滚动")
-        self.event_autoscroll_cb.setChecked(True)
-        self.export_event_btn = QPushButton("导出...")
-        self.clear_event_btn = QPushButton("清空")
-        event_header.addWidget(self.event_autoscroll_cb)
-        event_header.addWidget(self.export_event_btn)
-        event_header.addWidget(self.clear_event_btn)
-        self.event_view = QPlainTextEdit()
-        self.event_view.setReadOnly(True)
-        self.event_view.setFont(mono_font(9))
-        self.event_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.event_view.document().setMaximumBlockCount(5000)
-        event_layout.addLayout(event_header)
-        event_layout.addWidget(self.event_view, 1)
-        self.bottom_tabs.addTab(event_widget, "运行日志")
-
-        self.bottom_tabs.setMinimumHeight(190)
-        self.bottom_tabs.setMaximumHeight(270)
+        # 底部：报文监视 / 运行日志（独立面板）
+        self.log_panel = LogPanel(self, data_dir=self.data_dir)
+        self.bottom_tabs = self.log_panel
+        # 兼容外部/测试访问的名称
+        self.frame_view = self.log_panel.frame_view
+        self.event_view = self.log_panel.event_view
+        self.frame_filter_edit = self.log_panel.frame_filter_edit
 
         right = QSplitter(Qt.Orientation.Vertical)
         right.addWidget(self.eb90_detail)
@@ -543,11 +491,6 @@ class MainWindow(QMainWindow):
         self.table.itemChanged.connect(self._on_item_changed)
         self.search_edit.textChanged.connect(self._apply_point_filter)
         self.format_btn.clicked.connect(self._edit_point_format)
-        self.clear_frame_btn.clicked.connect(self._clear_frame_log)
-        self.clear_event_btn.clicked.connect(self.event_view.clear)
-        self.frame_filter_edit.textChanged.connect(self._render_frame_log)
-        self.export_frame_btn.clicked.connect(self._export_frames)
-        self.export_event_btn.clicked.connect(self._export_events)
         self.protocol_combo.currentIndexChanged.connect(
             self._on_protocol_changed
         )
@@ -1183,39 +1126,12 @@ class MainWindow(QMainWindow):
         apply_group_defaults(group, self._protocol_defaults, self._formats)
 
     def _battery_default_values(self) -> dict[str, float]:
-        snapshot = self.battery_model.snapshot()
-        defaults: dict[str, float] = {}
-        for group in self.device.groups.values():
-            for point in group.points:
-                if point.kind not in ("YC", "FIX") or point.inf <= 0:
-                    continue
-                key = point_key(point)
-                if point.kind == "YC":
-                    role = role_for_point(point)
-                    if role is not None and role in snapshot:
-                        defaults[key] = float(snapshot[role])
-                        continue
-                    raw = group.data[point.fun : point.fun + point.inf]
-                    if len(raw) < point.inf:
-                        raw += b"\x00" * (point.inf - len(raw))
-                    try:
-                        defaults[key] = self._format_for(point).decode_eng(
-                            raw, point.factor
-                        )
-                    except (ValueError, OverflowError, struct.error):
-                        continue
-                    continue
-
-                raw_default = default_for_point(point.name, self._protocol_defaults)
-                if raw_default is None:
-                    continue
-                fmt = self._format_for(point)
-                try:
-                    raw = fmt.encode_raw(raw_default, point.inf)
-                    defaults[key] = fmt.decode_eng(raw, point.factor)
-                except (ValueError, OverflowError, struct.error):
-                    continue
-        return defaults
+        return battery_default_values(
+            self.device,
+            self.battery_model.snapshot(),
+            self._protocol_defaults,
+            self._formats,
+        )
 
     def _mark_fix_read(self) -> None:
         for group in self.device.groups.values():
@@ -1308,60 +1224,23 @@ class MainWindow(QMainWindow):
                 group.data = bytearray(len(group.data))
 
     def _reset_model_protocol_settings(self) -> None:
-        config = self.battery_model.config
-        config.capacity_ah = 24.0
-        config.float_voltage = 53.5
-        config.charge_voltage = 57.0
-        config.empty_voltage = 42.0
-        config.undervoltage = 46.0
-        config.cutoff = 43.2
-        config.capacity_fault_soc = 5.0
+        reset_model_protocol_settings(self.battery_model.config)
 
     def _apply_model_setting(self, name: str, value: float) -> None:
-        """用协议里的定值点驱动内部电池模型，不额外暴露模型参数。"""
-        config = self.battery_model.config
-        if "电池容量" in name and "剩余" not in name and "故障" not in name:
-            config.capacity_ah = max(0.1, value)
-        elif "活化放电截止电压" in name or "寿命监测放电截止电压" in name:
-            config.cutoff = value / 100.0 if value > 100 else value
-        elif "剩余报警容量" in name:
-            config.capacity_fault_soc = max(0.0, min(100.0, value))
-        elif "充电电压" in name:
-            config.charge_voltage = value / 100.0 if value > 100 else value
-        elif "浮充电压" in name:
-            config.float_voltage = value / 100.0 if value > 100 else value
-        elif "电池欠压告警" in name or "欠压告警值" in name:
-            config.undervoltage = value / 100.0 if value > 100 else value
+        apply_model_setting(self.battery_model.config, name, value)
 
     def _sync_model_from_point_values(
         self, point_values: dict[str, float]
     ) -> None:
-        for group in self.device.groups.values():
-            for point in group.points:
-                if point.kind != "FIX":
-                    continue
-                if not point.can_read:
-                    continue
-                value = point_values.get(point_key(point))
-                if value is None:
-                    value = default_for_point(point.name, self._protocol_defaults)
-                if value is not None:
-                    self._apply_model_setting(point.name, value)
+        sync_model_from_point_values(
+            self.device,
+            self.battery_model.config,
+            self._protocol_defaults,
+            point_values,
+        )
 
     def _sync_model_from_group(self, group: Group) -> None:
-        if group.kind != "FIX":
-            return
-        for point in group.points:
-            if point.kind != "FIX" or point.inf <= 0:
-                continue
-            if not point.can_read:
-                continue
-            raw = self._read_point_bytes(group, point)
-            try:
-                value = self._format_for(point).decode_eng(raw, point.factor)
-            except (ValueError, OverflowError, struct.error):
-                continue
-            self._apply_model_setting(point.name, value)
+        sync_model_from_group(group, self.battery_model.config, self._formats)
 
     def _on_battery_tick(self) -> None:
         # 后台 tick 只推进内部模型并记录状态变化，不直接改点表
@@ -1508,27 +1387,9 @@ class MainWindow(QMainWindow):
         return updated
 
     def _clear_model_values(self) -> None:
-        configured = set(self.battery_model.config.point_values)
-        for group in self.device.groups.values():
-            for point in group.points:
-                role = role_for_point(point)
-                if role is None and point_key(point) not in configured:
-                    continue
-                if role == "temperature" and any(
-                    word in point.name for word in ("告警", "阈值")
-                ):
-                    continue
-                if point.kind == "YX":
-                    if (
-                        0 <= point.fun < len(group.data)
-                        and 0 <= point.inf < 8
-                    ):
-                        group.data[point.fun] &= ~(1 << point.inf) & 0xFF
-                elif point.kind in ("YC", "FIX") and point.inf > 0:
-                    end = point.fun + point.inf
-                    if end > len(group.data):
-                        group.data.extend(b"\x00" * (end - len(group.data)))
-                    group.data[point.fun:end] = b"\x00" * point.inf
+        clear_model_values(
+            self.device, set(self.battery_model.config.point_values)
+        )
         self._apply_yx_overrides()
         self._refresh_current_values()
         self._sync_yx_sim_widgets()
@@ -2055,67 +1916,14 @@ class MainWindow(QMainWindow):
         return rows
 
     def _style_table(self, headers: list[str]) -> None:
-        self.table.setColumnCount(len(headers))
-        self.table.setHorizontalHeaderLabels(headers)
-        header = self.table.horizontalHeader()
-        header.setStretchLastSection(True)
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        header.setMinimumSectionSize(56)
-        if len(headers) == 9:
-            widths = [80, 150, 56, 52, 110, 80, 60, 80]
-        elif len(headers) == 7:
-            widths = [80, 220, 68, 68, 112, 104]
-        elif len(headers) == 6 and headers[3] == "最后结果":
-            # Modbus 遥控 6 列：不能与 6 列遥信共用“字节/位”那套窄宽度
-            widths = [90, 230, 80, 112, 104]
-        elif len(headers) == 6:
-            widths = [80, 180, 60, 56, 80]
-        elif len(headers) == 4:
-            widths = [90, 220, 70]
-        else:
-            widths = []
-        metrics = header.fontMetrics()
-        for index in range(len(headers)):
-            base_width = widths[index] if index < len(widths) else 90
-            label = headers[index]
-            min_width = metrics.horizontalAdvance(label) + 28
-            self.table.setColumnWidth(index, max(base_width, min_width))
+        style_table(self.table, headers)
 
     def _fit_yk_columns(self) -> None:
-        """遥控表非末尾列只放大不缩小，确保表头/名称/结果/时间完整显示。"""
-        header = self.table.horizontalHeader()
-        metrics = header.fontMetrics()
-        for col in range(self.table.columnCount() - 1):
-            hdr_item = self.table.horizontalHeaderItem(col)
-            label = hdr_item.text() if hdr_item else ""
-            needed = max(metrics.horizontalAdvance(label) + 28, 60)
-            for row in range(self.table.rowCount()):
-                item = self.table.item(row, col)
-                if (
-                    item is None
-                    or not item.text()
-                    or self.table.rowSpan(row, col) > 1
-                ):
-                    continue
-                item_need = (
-                    QFontMetrics(item.font()).horizontalAdvance(item.text())
-                    + 26
-                )
-                needed = max(needed, item_need)
-            if label == "最后结果":
-                needed = max(needed, 120)
-            elif label in ("最后时间", "功能码", "子类型"):
-                needed = max(needed, 80)
-            self.table.setColumnWidth(
-                col, max(self.table.columnWidth(col), needed)
-            )
+        fit_yk_columns(self.table)
 
     @staticmethod
     def _make_item(text: str, editable: bool = False) -> QTableWidgetItem:
-        item = QTableWidgetItem(text)
-        if not editable:
-            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        return item
+        return make_item(text, editable)
 
     def _apply_point_filter(self) -> None:
         if not hasattr(self, "search_edit"):
@@ -2410,20 +2218,7 @@ class MainWindow(QMainWindow):
 
         fmt = self._format_for(point)
         raw_bytes = self._read_point_bytes(group, point)
-        raw_hex = format_hex(raw_bytes)
-        raw_value = fmt.decode_raw(raw_bytes)
-        scale = fmt.effective_scale(point.factor)
-        engineering_value = fmt.decode_eng(raw_bytes, point.factor)
-
-        show_decimal = 0 < point.inf <= 4
-        if fmt.is_float(point.inf) and point.inf == 4:
-            raw_dec = f"{raw_value:g}"
-        elif show_decimal:
-            raw_dec = str(int(round(raw_value)))
-        else:
-            raw_dec = "-"
-        engineering = f"{engineering_value:g}" if show_decimal else "-"
-
+        display = numeric_display(point, fmt, raw_bytes)
         note = self._build_numeric_note(point, fmt)
 
         coefficient_editable = (
@@ -2437,31 +2232,31 @@ class MainWindow(QMainWindow):
         self.table.setItem(row, 2, self._make_item(str(point.fun)))
         self.table.setItem(row, 3, self._make_item(str(point.inf)))
         self.table.setItem(
-            row, 4, self._make_item(raw_hex, editable=point.inf > 0)
+            row, 4, self._make_item(display.raw_hex, editable=point.inf > 0)
         )
-        self.table.setItem(row, 5, self._make_item(raw_dec, editable=show_decimal))
+        self.table.setItem(
+            row,
+            5,
+            self._make_item(display.raw_dec, editable=display.show_decimal),
+        )
         self.table.setItem(
             row,
             6,
-            self._make_item(f"{scale:g}", editable=coefficient_editable),
+            self._make_item(display.scale_text, editable=coefficient_editable),
         )
         self.table.setItem(
-            row, 7, self._make_item(engineering, editable=show_decimal)
+            row,
+            7,
+            self._make_item(display.engineering, editable=display.show_decimal),
         )
         self.table.setItem(row, 8, self._make_item(note))
 
     def _build_numeric_note(self, point: Point, fmt: PointFormat) -> str:
-        note_parts: list[str] = []
-        description = fmt.describe()
-        if description:
-            note_parts.append(description)
-        if point.ied_dot:
-            note_parts.append(f"ID={point.ied_dot}")
-        if point.kind == "FIX" and point.value_type:
-            note_parts.append(f"ValueType={point.value_type}")
-        if point.kind == "YC" and point_key(point) in self._yc_manual:
-            note_parts.append("手动覆盖")
-        return " | ".join(note_parts)
+        return numeric_note(
+            point,
+            fmt,
+            manual=point.kind == "YC" and point_key(point) in self._yc_manual,
+        )
 
     # ----------------------------------------------------------- value edits
 
@@ -2469,21 +2264,10 @@ class MainWindow(QMainWindow):
         return self._formats.get(point_key(point), PointFormat())
 
     def _read_point_bytes(self, group: Group, point: Point) -> bytes:
-        if point.inf <= 0:
-            return b""
-        end = point.fun + point.inf
-        if end > len(group.data):
-            group.data.extend(b"\x00" * (end - len(group.data)))
-        return bytes(group.data[point.fun:end])
+        return read_point_bytes(group, point)
 
     def _write_point_bytes(self, group: Group, point: Point, data: bytes) -> bool:
-        if point.inf <= 0 or len(data) != point.inf:
-            return False
-        end = point.fun + point.inf
-        if end > len(group.data):
-            group.data.extend(b"\x00" * (end - len(group.data)))
-        group.data[point.fun:end] = data
-        return True
+        return write_point_bytes(group, point, data)
 
     def _edit_point_format(self) -> None:
         if self.protocol_mode == "modbus":
@@ -2568,24 +2352,11 @@ class MainWindow(QMainWindow):
         try:
             fmt = self._format_for(point)
             raw_bytes = self._read_point_bytes(group, point)
-            raw_value = fmt.decode_raw(raw_bytes)
-            scale = fmt.effective_scale(point.factor)
-            engineering_value = fmt.decode_eng(raw_bytes, point.factor)
-
-            show_decimal = 0 < point.inf <= 4
-            if fmt.is_float(point.inf) and point.inf == 4:
-                raw_dec = f"{raw_value:g}"
-            elif show_decimal:
-                raw_dec = str(int(round(raw_value)))
-            else:
-                raw_dec = "-"
-
-            self.table.item(row, 4).setText(format_hex(raw_bytes))
-            self.table.item(row, 5).setText(raw_dec)
-            self.table.item(row, 6).setText(f"{scale:g}")
-            self.table.item(row, 7).setText(
-                f"{engineering_value:g}" if 0 < point.inf <= 4 else "-"
-            )
+            display = numeric_display(point, fmt, raw_bytes)
+            self.table.item(row, 4).setText(display.raw_hex)
+            self.table.item(row, 5).setText(display.raw_dec)
+            self.table.item(row, 6).setText(display.scale_text)
+            self.table.item(row, 7).setText(display.engineering)
             note_item = self.table.item(row, 8)
             if note_item is not None:
                 note_item.setText(self._build_numeric_note(point, fmt))
@@ -2792,262 +2563,32 @@ class MainWindow(QMainWindow):
         self.count_label.setText(f"RX {self._rx_count} / TX {self._tx_count}")
 
     def _log(self, tag: str, text: str) -> None:
-        timestamp = QDateTime.currentDateTime().toString("HH:mm:ss.zzz")
-        if tag == "WARN":
-            line = f"[{timestamp}] 警告 {text}"
-        elif tag == "ERR":
-            line = f"[{timestamp}] 错误 {text}"
-        else:
-            line = f"[{timestamp}] {text}"
-        self._append_line(self.event_view, self.event_autoscroll_cb, line)
+        self.log_panel.log(tag, text)
 
     def _log_frame(self, tag: str, text: str, frame: Frame | None = None) -> None:
-        timestamp = QDateTime.currentDateTime().toString("HH:mm:ss.zzz")
-        line = f"[{timestamp}] {tag:<5} {text}"
-        record = {
-            "time": timestamp,
-            "tag": tag,
-            "text": text,
-            "line": line,
-            "frame": frame,
-        }
-        self._frame_records.append(record)
-        if len(self._frame_records) > 5000:
-            self._frame_records.pop(0)
-        if self._frame_filter_matches(record):
-            self._append_frame_line(record)
-
-    def _append_frame_line(self, record: dict) -> None:
-        color = RED if record["tag"] == "RX" else BLUE_TX
-        cursor = self.frame_view.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        # 只有后续还要追加时才先换行，避免末尾留下空段落块
-        # 自动滚动到底时不会在最下方露出一块空白
-        if not self.frame_view.document().isEmpty():
-            cursor.insertBlock()
-        char_format = QTextCharFormat()
-        char_format.setForeground(QBrush(QColor(color)))
-        cursor.insertText(record["line"], char_format)
-        self.frame_view.setTextCursor(cursor)
-        if self.frame_autoscroll_cb.isChecked():
-            bar = self.frame_view.verticalScrollBar()
-            bar.setValue(bar.maximum())
+        self.log_panel.log_frame(tag, text, frame)
 
     def _frame_filter_matches(self, record: dict) -> bool:
-        query = self.frame_filter_edit.text().strip().lower()
-        if query and query not in record["text"].lower():
-            return False
-        return True
-
-    def _render_frame_log(self, *_args) -> None:
-        self.frame_view.clear()
-        for record in self._frame_records:
-            if self._frame_filter_matches(record):
-                self._append_frame_line(record)
+        return self.log_panel.filter_matches(record)
 
     def _clear_frame_log(self) -> None:
-        self._frame_records.clear()
-        self.frame_view.clear()
+        self.log_panel.clear_frame_log()
 
     def _export_frames(self) -> None:
-        records = [
-            record
-            for record in self._frame_records
-            if self._frame_filter_matches(record)
-        ]
-        if not records:
-            QMessageBox.information(self, "导出报文", "当前过滤条件下没有报文")
-            return
-        path, selected_filter = QFileDialog.getSaveFileName(
-            self,
-            "导出报文",
-            str(self.data_dir / "frames.txt"),
-            "文本文件 (*.txt);;Markdown (*.md);;Word 文档 (*.docx)",
-        )
-        if not path:
-            return
-
-        target = Path(path)
-        if target.suffix.lower() not in (".txt", ".md", ".docx"):
-            if "Word" in selected_filter:
-                suffix = ".docx"
-            elif "Markdown" in selected_filter:
-                suffix = ".md"
-            else:
-                suffix = ".txt"
-            target = target.with_suffix(suffix)
-        path = str(target)
-
-        filter_text = self.frame_filter_edit.text().strip()
-
-        try:
-            suffix = target.suffix.lower()
-            if suffix == ".docx":
-                self._write_frames_docx(path, records, filter_text)
-            elif suffix == ".md":
-                self._write_frames_md(path, records, filter_text)
-            else:
-                self._write_frames_txt(path, records, filter_text)
-        except (OSError, ValueError) as exc:
-            QMessageBox.critical(self, "导出失败", str(exc))
-            return
-        self._log("INFO", f"已导出 {len(records)} 条报文: {path}")
-
-    @staticmethod
-    def _frame_text(record: dict) -> str:
-        frame = record.get("frame")
-        return frame.hex() if frame is not None else record["text"]
-
-    @classmethod
-    def _frame_lines(cls, records: list[dict]) -> list[str]:
-        return [
-            f"[{record['time']}] {record['tag']:<3} {cls._frame_text(record)}"
-            for record in records
-        ]
-
-    @classmethod
-    def _write_frames_txt(
-        cls, path: str, records: list[dict], filter_text: str
-    ) -> None:
-        exported = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
-        lines = [
-            "充电机模拟器 报文记录",
-            f"导出时间: {exported}",
-            f"过滤条件: {filter_text or '全部'}",
-            f"条数: {len(records)}",
-            "",
-        ]
-        lines.extend(cls._frame_lines(records))
-        Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
-
-    @classmethod
-    def _write_frames_md(
-        cls, path: str, records: list[dict], filter_text: str
-    ) -> None:
-        exported = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
-        lines = [
-            "# 充电机模拟器 报文记录",
-            "",
-            f"- 导出时间：{exported}",
-            f"- 过滤条件：{filter_text or '全部'}",
-            f"- 条数：{len(records)}",
-            "",
-            "```text",
-        ]
-        lines.extend(cls._frame_lines(records))
-        lines.append("```")
-        Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-    @classmethod
-    def _write_frames_docx(
-        cls, path: str, records: list[dict], filter_text: str
-    ) -> None:
-        exported = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
-        colored_lines = [
-            (
-                f"[{record['time']}] {record['tag']:<3} {cls._frame_text(record)}",
-                RED if record["tag"] == "RX" else BLUE_TX,
-            )
-            for record in records
-        ]
-        write_lines_docx(
-            path,
-            "充电机模拟器 报文记录",
-            [
-                f"导出时间：{exported}",
-                f"过滤条件：{filter_text or '全部'}",
-                f"条数：{len(records)}",
-            ],
-            colored_lines,
-        )
-
-    @classmethod
-    def _write_events_txt(cls, path: str, text: str) -> None:
-        Path(path).write_text(text, encoding="utf-8")
-
-    @classmethod
-    def _write_events_md(cls, path: str, text: str) -> None:
-        lines = [line for line in text.splitlines() if line.strip()]
-        exported = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
-        out = [
-            "# 充电机模拟器 运行日志",
-            "",
-            f"- 导出时间：{exported}",
-            f"- 条数：{len(lines)}",
-            "",
-            "```text",
-        ]
-        out.extend(lines)
-        out.append("```")
-        Path(path).write_text("\n".join(out) + "\n", encoding="utf-8")
-
-    @classmethod
-    def _write_events_docx(cls, path: str, text: str) -> None:
-        lines = [line for line in text.splitlines() if line.strip()]
-        exported = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
-        colored_lines: list[str | tuple[str, str | None]] = []
-        for line in lines:
-            color: str | None = None
-            if line.startswith("[") and "]" in line:
-                rest = line.split("]", 1)[1].lstrip()
-                if rest.startswith("错误"):
-                    color = RED
-                elif rest.startswith("警告"):
-                    color = AMBER
-            colored_lines.append((line, color) if color else line)
-        write_lines_docx(
-            path,
-            "充电机模拟器 运行日志",
-            [f"导出时间：{exported}", f"条数：{len(lines)}"],
-            colored_lines,
-        )
+        self.log_panel.export_frames()
 
     def _export_events(self) -> None:
-        text = self.event_view.toPlainText()
-        if not text.strip():
-            QMessageBox.information(self, "导出运行日志", "运行日志为空")
-            return
-        path, selected_filter = QFileDialog.getSaveFileName(
-            self,
-            "导出运行日志",
-            str(self.data_dir / "events.txt"),
-            "文本文件 (*.txt);;Markdown (*.md);;Word 文档 (*.docx)",
-        )
-        if not path:
-            return
-        target = Path(path)
-        if target.suffix.lower() not in (".txt", ".md", ".docx"):
-            if "Word" in selected_filter:
-                suffix = ".docx"
-            elif "Markdown" in selected_filter:
-                suffix = ".md"
-            else:
-                suffix = ".txt"
-            target = target.with_suffix(suffix)
-        path = str(target)
-        try:
-            suffix = target.suffix.lower()
-            if suffix == ".docx":
-                self._write_events_docx(path, text)
-            elif suffix == ".md":
-                self._write_events_md(path, text)
-            else:
-                self._write_events_txt(path, text)
-        except (OSError, ValueError) as exc:
-            QMessageBox.critical(self, "导出失败", str(exc))
-            return
-        self._log("INFO", f"运行日志已导出: {path}")
+        self.log_panel.export_events()
 
-    @staticmethod
-    def _append_line(
-        view: QPlainTextEdit,
-        autoscroll: QCheckBox,
-        line: str,
-    ) -> None:
-        view.appendPlainText(line)
-        if autoscroll.isChecked():
-            bar = view.verticalScrollBar()
-            bar.setValue(bar.maximum())
+    # 兼容旧测试/调用入口，实际实现位于 app.exporters
+    _frame_text = staticmethod(exporters.frame_text)
+    _frame_lines = staticmethod(exporters.frame_lines)
+    _write_frames_txt = staticmethod(exporters.write_frames_txt)
+    _write_frames_md = staticmethod(exporters.write_frames_md)
+    _write_frames_docx = staticmethod(exporters.write_frames_docx)
+    _write_events_txt = staticmethod(exporters.write_events_txt)
+    _write_events_md = staticmethod(exporters.write_events_md)
+    _write_events_docx = staticmethod(exporters.write_events_docx)
 
     def closeEvent(self, event) -> None:
         self._save_settings()

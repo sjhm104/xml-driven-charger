@@ -55,8 +55,15 @@ build_exe.bat
 |---|---|
 | `app/main.py` | 入口（调用 `apply_macos_theme`） |
 | `app/ui_style.py` | macOS 浅色主题：Fusion + QSS、配色常量、运行时绘制勾选/箭头/分类图标 |
-| `app/main_window.py` | 主窗口、串口、报文监视、电池模型、协议分流 |
-| `app/yx_sim.py` | `YxSimController`：遥信手动指定/置分纯逻辑状态管理（不依赖 Qt） |
+| `app/main_window.py` | 主窗口：串口、协议分流、XML/点表交互协调、界面布局 |
+| `app/log_panel.py` | `LogPanel`：报文监视/运行日志标签页、过滤、自动滚动、导出入口 |
+| `app/exporters.py` | 报文/运行日志 TXT/Markdown/Word 导出纯逻辑（无 Qt 依赖） |
+| `app/docx_export.py` | 纯标准库逐行 Word(.docx) 生成（支持逐行颜色） |
+| `app/param_dialog.py` | `ParamTableDialog`：参数对话框公共基类（搜索/标签页/名称-系数-配置值表/校验） |
+| `app/point_view.py` | 数值显示解码、说明文本、点数据区字节读写纯逻辑（无 Qt 依赖） |
+| `app/table_helpers.py` | 点表列宽/表头适配与表格项构造辅助 |
+| `app/battery_profile.py` | 电池默认值、定值驱动模型、模型与点表同步/清空领域逻辑（无 Qt 依赖） |
+| `app/yx_sim.py` | `YxSimController`：遥信手动指定/置分纯逻辑状态管理（无 Qt 依赖） |
 | `app/device_model.py` | EB90 XML 点表模型、访问属性、跳过只写定值 |
 | `app/protocol_engine.py` | EB90 应答引擎（0x01/0x02/0x1A/0x1B/0x83/0x03） |
 | `app/protocol_defaults.py` | 按型号的协议出厂默认值 |
@@ -76,6 +83,7 @@ build_exe.bat
 
 - EB90：`QSerialPort` 字节 → `FrameCodec.extract()` → `MainWindow._handle_frame()` → `ProtocolEngine` → `_send_response()`。
 - Modbus：`QSerialPort` 字节 → `ModbusCodec.extract()` → `_handle_modbus_frame()` → `ModbusEngine` → `_send_response()`。
+- 界面/领域边界：纯领域与导出模块（`device_model`、`modbus_model`、`battery_model`、`battery_profile`、`point_view`、`yx_sim`、`exporters`、`docx_export`）不依赖 PySide6；Qt 组件集中在 `main_window`、`log_panel`、参数对话框、`table_helpers`、`ui_style`。
 - 分帧重同步：Modbus 未知功能码或 CRC 错只丢 1 字节，不死等 8 字节；编解码器层仍保留不完整帧。残帧空闲超时（`RX_IDLE_TIMEOUT_MS=60ms`，由 `_rx_timeout_timer` 和 `_check_rx_timeout` 清理）与缓冲上限在 `MainWindow` 层处理，避免伪长头卡队。
 - 每个 EB90 组的 `bytearray` 是唯一数据源；XML 点只是类型化视图。
 - Modbus 使用独立的 `ModbusModel`，寄存器按 **地址** 存储；不要把 EB90 的 `GroupNo/EntryNo/FUN/INF` 语义套到 Modbus XML。
