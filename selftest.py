@@ -1146,6 +1146,30 @@ def run_gui_selftest(check) -> bool:
             and not win.clear_yx_force_btn.property("accent"),
             "遥信操作按钮常亮且为正常高对比按钮样式",
         )
+        from PySide6.QtWidgets import QScrollArea
+
+        scroll_areas = win.findChildren(QScrollArea)
+        nav_card = win.category_list.parentWidget()
+        left_widget = nav_card.parentWidget()
+        nav_top = nav_card.mapTo(win, nav_card.rect().topLeft()).y()
+        left_top = left_widget.mapTo(win, left_widget.rect().topLeft()).y()
+        nav_bottom = nav_top + nav_card.height()
+        batt_top = win.battery_group.mapTo(
+            win, win.battery_group.rect().topLeft()
+        ).y()
+        check(
+            len(scroll_areas) == 1
+            and win.yx_sim_group.isAncestorOf(scroll_areas[0])
+            and not any(
+                "勾选为合" in lb.text()
+                for lb in win.findChildren(QLabel)
+            )
+            and nav_top == left_top
+            and 0 < batt_top - nav_bottom <= 16
+            and 190 <= win.bottom_tabs.height() <= 270
+            and 100 <= win.frame_view.height() <= 200,
+            "左侧无外层滚动条且卡片贴顶排列、遥信说明已删、底部文本区高度适中",
+        )
         win.hide()
         check(
             not win._open_port(silent=True),
@@ -1743,26 +1767,66 @@ def run_gui_selftest(check) -> bool:
         win.protocol_combo.setCurrentIndex(win.protocol_combo.findData("eb90"))
         win._load_xml_path(str(XML_PATH))
 
-        # 电池参数 / Modbus 参数 / 主表行内编辑器与单元格几何完全对齐（不右移下移）
+        # 电池参数 / Modbus 参数：遥测与定值分标签，名称/系数/配置值三列
         if not (win.modbus_model.holding or win.modbus_model.coils):
             win.modbus_model.load_xml(str(MODBUS_XML_PATH))
-        bdlg = BatteryConfigDialog(win, win.battery_model.config, win.device)
+        bdlg = BatteryConfigDialog(
+            win,
+            win.battery_model.config,
+            win.device,
+            win._battery_default_values(),
+            win._formats,
+        )
         bdlg.show()
         mdlg = ModbusConfigDialog(win, win.modbus_model)
         mdlg.show()
         app.processEvents()
 
-        def editor_aligned(table) -> bool:
-            row = 0
-            col = 1 if table.columnCount() == 2 else 7
-            if table.columnCount() != 2:
-                item_obj = table.item(row, col)
-                # 主表定值未读不可编辑，先放到可编辑的遥测上测试
-                win.category = "YC"
-                win._populate_category("YC")
-                item_obj = win.table.item(0, 7)
-                row, col = 0, 7
-                table = win.table
+        def find_table_row(table, name_substr: str) -> int:
+            for r in range(table.rowCount()):
+                item = table.item(r, 0)
+                if item is not None and name_substr in item.text():
+                    return r
+            return -1
+
+        eb_yc_table = bdlg.tables["YC"]
+        eb_fix_table = bdlg.tables["FIX"]
+        eb_coef_row = find_table_row(eb_yc_table, "电池电压")
+        eb_fix_row = find_table_row(eb_fix_table, "活化放电截止电压")
+        mb_yc_idx = -1
+        mb_fix_idx = -1
+        for r in range(mdlg.tables["遥测"].rowCount()):
+            if "电池组1电压" in mdlg.tables["遥测"].item(r, 0).text():
+                mb_yc_idx = r
+                break
+        for r in range(mdlg.tables["定值"].rowCount()):
+            if "活化截止电压" in mdlg.tables["定值"].item(r, 0).text():
+                mb_fix_idx = r
+                break
+        check(
+            [bdlg.tab_widget.tabText(i) for i in range(bdlg.tab_widget.count())]
+            == ["遥测", "定值"]
+            and [mdlg.tab_widget.tabText(i) for i in range(mdlg.tab_widget.count())]
+            == ["遥测", "定值"]
+            and all(
+                [t.horizontalHeaderItem(c).text() for c in range(t.columnCount())]
+                == ["名称", "系数", "配置值"]
+                for t in list(bdlg.tables.values()) + list(mdlg.tables.values())
+            )
+            and eb_coef_row >= 0
+            and eb_yc_table.item(eb_coef_row, 1).text() == "0.001"
+            and eb_fix_row >= 0
+            and eb_fix_table.item(eb_fix_row, 1).text() == "1"
+            and mb_yc_idx >= 0
+            and mdlg.tables["遥测"].item(mb_yc_idx, 1).text() == "0.001"
+            and mb_fix_idx >= 0
+            and mdlg.tables["定值"].item(mb_fix_idx, 1).text() == "0.01"
+            and abs(float(mdlg.tables["定值"].item(mb_fix_idx, 2).text()) - 23.0)
+            < 1e-6,
+            "电池参数与 Modbus 参数均分遥测/定值标签并显示系数列（0.001/1/0.01）",
+        )
+
+        def editor_aligned(table, row: int, col: int) -> bool:
             idx = table.model().index(row, col)
             table.setCurrentIndex(idx)
             table.editItem(table.item(row, col))
@@ -1785,11 +1849,14 @@ def run_gui_selftest(check) -> bool:
             app.processEvents()
             return ok
 
-        bdlg_ok = editor_aligned(bdlg.table)
-        mdlg_ok = editor_aligned(mdlg.table)
+        bdlg_ok = editor_aligned(eb_yc_table, 0, 2)
+        mdlg_ok = editor_aligned(mdlg.tables["遥测"], 0, 2)
         win.show()
         app.processEvents()
-        main_tbl_ok = editor_aligned(win.table)
+        win.category = "YC"
+        win._populate_category("YC")
+        app.processEvents()
+        main_tbl_ok = editor_aligned(win.table, 0, 7)
         win.hide()
         app.processEvents()
         check(
@@ -1798,6 +1865,127 @@ def run_gui_selftest(check) -> bool:
         )
         bdlg.close()
         mdlg.close()
+
+        # 运行日志中文提示与 TXT / Markdown / Word(.docx) 导出
+        before_lines = len(win.event_view.toPlainText().splitlines())
+        win._log("WARN", "测试警告消息")
+        win._log("ERR", "测试错误消息")
+        win._log("INFO", "测试信息消息")
+        win._log("MODEL", "测试模型消息")
+        win._log("SKIP", "测试跳过消息")
+        win._log("SIM", "测试模拟消息")
+        new_lines = win.event_view.toPlainText().splitlines()[before_lines:]
+        check(
+            len(new_lines) == 6
+            and new_lines[0].endswith("] 警告 测试警告消息")
+            and new_lines[1].endswith("] 错误 测试错误消息")
+            and all(
+                tag not in "".join(new_lines[2:])
+                for tag in ("INFO", "WARN", "ERR", "MODEL", "SKIP", "SIM")
+            )
+            and not any(
+                "INFO / WARN" in lb.text() for lb in win.findChildren(QLabel)
+            ),
+            "运行日志仅对警告/错误加中文前缀，其他日志无标签且移除英文提示行",
+        )
+
+        # 报文监视自动滚动到底无尾随空段落块
+        from PySide6.QtGui import QTextCursor
+
+        win._clear_frame_log()
+        for i in range(20):
+            win._log_frame(
+                "RX" if i % 2 == 0 else "TX",
+                f"EB 90 03 01 01 01 {i:02X}",
+                None,
+            )
+        win.bottom_tabs.setCurrentIndex(0)
+        app.processEvents()
+        frame_doc = win.frame_view.document()
+        frame_bar = win.frame_view.verticalScrollBar()
+        end_cursor = QTextCursor(frame_doc)
+        end_cursor.movePosition(QTextCursor.MoveOperation.End)
+        check(
+            frame_doc.blockCount() == 20
+            and frame_doc.lastBlock().text().endswith(
+                "EB 90 03 01 01 01 13"
+            )
+            and frame_bar.value() == frame_bar.maximum(),
+            "报文监视自动滚动到底且末尾无多余空段落块",
+        )
+
+        import zipfile
+        import xml.etree.ElementTree as ET
+
+        with tempfile.TemporaryDirectory() as export_dir:
+            edir = Path(export_dir)
+            records = [
+                {
+                    "time": "10:00:00.000",
+                    "tag": "RX",
+                    "text": "EB 90 03 01 01 01 81",
+                },
+                {
+                    "time": "10:00:00.100",
+                    "tag": "TX",
+                    "text": "EB 90 05 01 81 01 00 00 87",
+                },
+            ]
+            for suffix in ("txt", "md", "docx"):
+                getattr(win, f"_write_frames_{suffix}")(
+                    str(edir / f"frames.{suffix}"), records, "EB 90"
+                )
+            log_text = "\n".join(
+                [
+                    "[10:00:00.000] 警告 测试警告消息",
+                    "[10:00:00.100] 错误 测试错误消息",
+                    "[10:00:00.200] 测试信息消息",
+                ]
+            )
+            for suffix in ("txt", "md", "docx"):
+                getattr(win, f"_write_events_{suffix}")(
+                    str(edir / f"events.{suffix}"), log_text
+                )
+            f_txt = (edir / "frames.txt").read_text(encoding="utf-8-sig")
+            f_md = (edir / "frames.md").read_text(encoding="utf-8")
+            e_txt = (edir / "events.txt").read_text(encoding="utf-8")
+            e_md = (edir / "events.md").read_text(encoding="utf-8")
+            doc_contents = {}
+            for name in ("frames.docx", "events.docx"):
+                with zipfile.ZipFile(edir / name) as zf:
+                    assert zf.testzip() is None
+                    assert {
+                        "[Content_Types].xml",
+                        "_rels/.rels",
+                        "word/document.xml",
+                    } <= set(zf.namelist())
+                    xml_text = zf.read("word/document.xml").decode("utf-8")
+                    ET.fromstring(xml_text)
+                    doc_contents[name] = xml_text
+            frame_line = "[10:00:00.000] RX  EB 90 03 01 01 01 81"
+            warn_line = "[10:00:00.000] 警告 测试警告消息"
+            check(
+                "充电机模拟器 报文记录" in f_txt
+                and frame_line in f_txt
+                and "# 充电机模拟器 报文记录" in f_md
+                and frame_line in f_md
+                and "| 时间 |" not in f_md
+                and "警告 测试警告消息" in e_txt
+                and "# 充电机模拟器 运行日志" in e_md
+                and warn_line in e_md
+                and "| 时间 |" not in e_md
+                and "充电机模拟器 报文记录" in doc_contents["frames.docx"]
+                and frame_line in doc_contents["frames.docx"]
+                and '<w:color w:val="D70015"/>' in doc_contents["frames.docx"]
+                and '<w:color w:val="0062CC"/>' in doc_contents["frames.docx"]
+                and "<w:tbl" not in doc_contents["frames.docx"]
+                and "充电机模拟器 运行日志" in doc_contents["events.docx"]
+                and warn_line in doc_contents["events.docx"]
+                and '<w:color w:val="B25000"/>' in doc_contents["events.docx"]
+                and '<w:color w:val="D70015"/>' in doc_contents["events.docx"]
+                and "<w:tbl" not in doc_contents["events.docx"],
+                "报文与运行日志导出 TXT / Markdown / Word 均为逐行文本（非表格），Word 保留 RX/TX 与警告/错误颜色",
+            )
         return True
     finally:
         for t in (

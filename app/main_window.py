@@ -54,6 +54,7 @@ from app.device_model import (
     format_hex,
     parse_hex,
 )
+from app.docx_export import write_lines_docx
 from app.frame_codec import Frame, FrameCodec
 from app.point_format import PointFormat
 from app.point_format_dialog import PointFormatDialog
@@ -72,6 +73,7 @@ from app.modbus_model import ModbusModel, apply_modbus_snapshot
 from app.modbus_config_dialog import ModbusConfigDialog
 from app.yx_sim import YxSimController
 from app.ui_style import (
+    AMBER,
     BLUE_TX,
     RED,
     TEXT_SECONDARY,
@@ -91,7 +93,7 @@ RX_BUFFER_MAX_BYTES = 8192
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("充电机模拟器 - EB90 通用规约")
+        self.setWindowTitle("充电机模拟器 - 通用充电机协议")
         self.setMinimumSize(1040, 640)
         self.resize(1280, 780)
 
@@ -310,8 +312,7 @@ class MainWindow(QMainWindow):
 
         self.category_list = QListWidget()
         self.category_list.setIconSize(QSize(18, 18))
-        self.category_list.setMinimumHeight(162)
-        self.category_list.setMaximumHeight(168)
+        self.category_list.setFixedHeight(152)
         self.category_list.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
@@ -347,27 +348,21 @@ class MainWindow(QMainWindow):
         yx_header.addWidget(self.clear_yx_force_btn)
         yx_sim_layout.addLayout(yx_header)
 
-        yx_sim_hint = QLabel(
-            "勾选为合，取消勾选为分；\n模型或遥控更新的状态会自动同步勾选。"
-        )
-        yx_sim_hint.setObjectName("hintLabel")
-        yx_sim_hint.setWordWrap(True)
-        yx_sim_layout.addWidget(yx_sim_hint)
-
         self.yx_checks_host = QWidget()
         self.yx_checks_layout = QVBoxLayout(self.yx_checks_host)
         self.yx_checks_layout.setContentsMargins(0, 0, 0, 0)
         self.yx_checks_layout.setSpacing(2)
         yx_scroll = QScrollArea()
         yx_scroll.setWidgetResizable(True)
-        yx_scroll.setMinimumHeight(160)
+        yx_scroll.setMinimumHeight(110)
+        yx_scroll.setMaximumHeight(180)
         yx_scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
         yx_scroll.setWidget(self.yx_checks_host)
-        yx_sim_layout.addWidget(yx_scroll, 1)
+        yx_sim_layout.addWidget(yx_scroll, 0)
         self.yx_sim_group.setVisible(False)
-        left_layout.addWidget(self.yx_sim_group, 1)
+        left_layout.addWidget(self.yx_sim_group, 0)
 
         # 左侧：电池模型（仅保留参数入口，模型默认运行）
         battery_group = QFrame()
@@ -387,6 +382,7 @@ class MainWindow(QMainWindow):
         )
         battery_layout.addWidget(self.battery_config_btn)
         left_layout.addWidget(battery_group, 0)
+        left_layout.addStretch(1)
 
         # 右侧：点表卡片
         self.group_title = QLabel("未选择组")
@@ -417,7 +413,7 @@ class MainWindow(QMainWindow):
         info_row.addWidget(self.format_btn)
         info_row.addWidget(self._field_label("搜索:"))
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("名称 / 偏移 / HEX")
+        self.search_edit.setPlaceholderText("名称")
         self.search_edit.setFixedWidth(200)
         self.search_edit.setClearButtonEnabled(True)
         info_row.addWidget(self.search_edit)
@@ -480,7 +476,7 @@ class MainWindow(QMainWindow):
         self.frame_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.frame_view.document().setMaximumBlockCount(5000)
         frame_layout.addLayout(frame_header)
-        frame_layout.addWidget(self.frame_view)
+        frame_layout.addWidget(self.frame_view, 1)
         self.bottom_tabs.addTab(frame_widget, "报文监视")
 
         event_widget = QWidget()
@@ -489,9 +485,6 @@ class MainWindow(QMainWindow):
         event_layout.setSpacing(6)
         event_header = QHBoxLayout()
         event_header.setSpacing(8)
-        event_tip = QLabel("INFO / WARN / ERR / SIM / MODEL / SKIP")
-        event_tip.setObjectName("secondaryLabel")
-        event_header.addWidget(event_tip)
         event_header.addStretch(1)
         self.event_autoscroll_cb = QCheckBox("自动滚动")
         self.event_autoscroll_cb.setChecked(True)
@@ -506,24 +499,21 @@ class MainWindow(QMainWindow):
         self.event_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.event_view.document().setMaximumBlockCount(5000)
         event_layout.addLayout(event_header)
-        event_layout.addWidget(self.event_view)
+        event_layout.addWidget(self.event_view, 1)
         self.bottom_tabs.addTab(event_widget, "运行日志")
+
+        self.bottom_tabs.setMinimumHeight(190)
+        self.bottom_tabs.setMaximumHeight(270)
 
         right = QSplitter(Qt.Orientation.Vertical)
         right.addWidget(self.eb90_detail)
         right.addWidget(self.bottom_tabs)
-        right.setSizes([520, 230])
+        right.setSizes([440, 270])
 
-        left_scroll = QScrollArea()
-        left_scroll.setWidgetResizable(True)
-        left_scroll.setMinimumWidth(300)
-        left_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        left_scroll.setWidget(left)
+        left.setMinimumWidth(300)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.addWidget(left_scroll)
+        splitter.addWidget(left)
         splitter.addWidget(right)
         splitter.setSizes([320, 960])
 
@@ -689,7 +679,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(
             "充电机模拟器 - Modbus RTU"
             if is_modbus
-            else "充电机模拟器 - EB90 通用规约"
+            else "充电机模拟器 - 通用充电机协议"
         )
         self._update_status()
         if is_modbus:
@@ -699,7 +689,7 @@ class MainWindow(QMainWindow):
             self.battery_model.config.point_values = {}
             self._reset_model_protocol_settings()
             self.battery_model.reset()
-            self._log("INFO", "协议切换为 EB90，请加载 EB90 XML")
+            self._log("INFO", "协议切换为通用充电机协议，请加载通用充电机XML")
         self._sync_yx_sim_widgets()
 
     def _on_modbus_word_mode_changed(self, *_args) -> None:
@@ -1244,6 +1234,7 @@ class MainWindow(QMainWindow):
             self.battery_model.config,
             self.device,
             self._battery_default_values(),
+            self._formats,
         )
         if (
             dialog.exec() != QDialog.DialogCode.Accepted
@@ -2802,7 +2793,12 @@ class MainWindow(QMainWindow):
 
     def _log(self, tag: str, text: str) -> None:
         timestamp = QDateTime.currentDateTime().toString("HH:mm:ss.zzz")
-        line = f"[{timestamp}] {tag:<5} {text}"
+        if tag == "WARN":
+            line = f"[{timestamp}] 警告 {text}"
+        elif tag == "ERR":
+            line = f"[{timestamp}] 错误 {text}"
+        else:
+            line = f"[{timestamp}] {text}"
         self._append_line(self.event_view, self.event_autoscroll_cb, line)
 
     def _log_frame(self, tag: str, text: str, frame: Frame | None = None) -> None:
@@ -2825,10 +2821,13 @@ class MainWindow(QMainWindow):
         color = RED if record["tag"] == "RX" else BLUE_TX
         cursor = self.frame_view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
+        # 只有后续还要追加时才先换行，避免末尾留下空段落块
+        # 自动滚动到底时不会在最下方露出一块空白
+        if not self.frame_view.document().isEmpty():
+            cursor.insertBlock()
         char_format = QTextCharFormat()
         char_format.setForeground(QBrush(QColor(color)))
         cursor.insertText(record["line"], char_format)
-        cursor.insertBlock()
         self.frame_view.setTextCursor(cursor)
         if self.frame_autoscroll_cb.isChecked():
             bar = self.frame_view.verticalScrollBar()
@@ -2863,25 +2862,33 @@ class MainWindow(QMainWindow):
             self,
             "导出报文",
             str(self.data_dir / "frames.txt"),
-            "文本文件 (*.txt);;Markdown (*.md)",
+            "文本文件 (*.txt);;Markdown (*.md);;Word 文档 (*.docx)",
         )
         if not path:
             return
 
         target = Path(path)
-        if target.suffix.lower() not in (".txt", ".md"):
-            suffix = ".md" if "Markdown" in selected_filter else ".txt"
+        if target.suffix.lower() not in (".txt", ".md", ".docx"):
+            if "Word" in selected_filter:
+                suffix = ".docx"
+            elif "Markdown" in selected_filter:
+                suffix = ".md"
+            else:
+                suffix = ".txt"
             target = target.with_suffix(suffix)
         path = str(target)
 
         filter_text = self.frame_filter_edit.text().strip()
 
         try:
-            if target.suffix.lower() == ".md":
+            suffix = target.suffix.lower()
+            if suffix == ".docx":
+                self._write_frames_docx(path, records, filter_text)
+            elif suffix == ".md":
                 self._write_frames_md(path, records, filter_text)
             else:
                 self._write_frames_txt(path, records, filter_text)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "导出失败", str(exc))
             return
         self._log("INFO", f"已导出 {len(records)} 条报文: {path}")
@@ -2890,6 +2897,13 @@ class MainWindow(QMainWindow):
     def _frame_text(record: dict) -> str:
         frame = record.get("frame")
         return frame.hex() if frame is not None else record["text"]
+
+    @classmethod
+    def _frame_lines(cls, records: list[dict]) -> list[str]:
+        return [
+            f"[{record['time']}] {record['tag']:<3} {cls._frame_text(record)}"
+            for record in records
+        ]
 
     @classmethod
     def _write_frames_txt(
@@ -2903,10 +2917,7 @@ class MainWindow(QMainWindow):
             f"条数: {len(records)}",
             "",
         ]
-        for record in records:
-            lines.append(
-                f"[{record['time']}] {record['tag']:<3} {cls._frame_text(record)}"
-            )
+        lines.extend(cls._frame_lines(records))
         Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
 
     @classmethod
@@ -2921,32 +2932,108 @@ class MainWindow(QMainWindow):
             f"- 过滤条件：{filter_text or '全部'}",
             f"- 条数：{len(records)}",
             "",
-            "| 时间 | 方向 | 原始帧 |",
-            "|---|---|---|",
+            "```text",
         ]
-        for record in records:
-            frame_text = cls._frame_text(record).replace("|", "\\|")
-            lines.append(
-                f"| {record['time']} | {record['tag']} | `{frame_text}` |"
-            )
+        lines.extend(cls._frame_lines(records))
+        lines.append("```")
         Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    @classmethod
+    def _write_frames_docx(
+        cls, path: str, records: list[dict], filter_text: str
+    ) -> None:
+        exported = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
+        colored_lines = [
+            (
+                f"[{record['time']}] {record['tag']:<3} {cls._frame_text(record)}",
+                RED if record["tag"] == "RX" else BLUE_TX,
+            )
+            for record in records
+        ]
+        write_lines_docx(
+            path,
+            "充电机模拟器 报文记录",
+            [
+                f"导出时间：{exported}",
+                f"过滤条件：{filter_text or '全部'}",
+                f"条数：{len(records)}",
+            ],
+            colored_lines,
+        )
+
+    @classmethod
+    def _write_events_txt(cls, path: str, text: str) -> None:
+        Path(path).write_text(text, encoding="utf-8")
+
+    @classmethod
+    def _write_events_md(cls, path: str, text: str) -> None:
+        lines = [line for line in text.splitlines() if line.strip()]
+        exported = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
+        out = [
+            "# 充电机模拟器 运行日志",
+            "",
+            f"- 导出时间：{exported}",
+            f"- 条数：{len(lines)}",
+            "",
+            "```text",
+        ]
+        out.extend(lines)
+        out.append("```")
+        Path(path).write_text("\n".join(out) + "\n", encoding="utf-8")
+
+    @classmethod
+    def _write_events_docx(cls, path: str, text: str) -> None:
+        lines = [line for line in text.splitlines() if line.strip()]
+        exported = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
+        colored_lines: list[str | tuple[str, str | None]] = []
+        for line in lines:
+            color: str | None = None
+            if line.startswith("[") and "]" in line:
+                rest = line.split("]", 1)[1].lstrip()
+                if rest.startswith("错误"):
+                    color = RED
+                elif rest.startswith("警告"):
+                    color = AMBER
+            colored_lines.append((line, color) if color else line)
+        write_lines_docx(
+            path,
+            "充电机模拟器 运行日志",
+            [f"导出时间：{exported}", f"条数：{len(lines)}"],
+            colored_lines,
+        )
 
     def _export_events(self) -> None:
         text = self.event_view.toPlainText()
         if not text.strip():
             QMessageBox.information(self, "导出运行日志", "运行日志为空")
             return
-        path, _ = QFileDialog.getSaveFileName(
+        path, selected_filter = QFileDialog.getSaveFileName(
             self,
             "导出运行日志",
             str(self.data_dir / "events.txt"),
-            "文本 (*.txt)",
+            "文本文件 (*.txt);;Markdown (*.md);;Word 文档 (*.docx)",
         )
         if not path:
             return
+        target = Path(path)
+        if target.suffix.lower() not in (".txt", ".md", ".docx"):
+            if "Word" in selected_filter:
+                suffix = ".docx"
+            elif "Markdown" in selected_filter:
+                suffix = ".md"
+            else:
+                suffix = ".txt"
+            target = target.with_suffix(suffix)
+        path = str(target)
         try:
-            Path(path).write_text(text, encoding="utf-8")
-        except OSError as exc:
+            suffix = target.suffix.lower()
+            if suffix == ".docx":
+                self._write_events_docx(path, text)
+            elif suffix == ".md":
+                self._write_events_md(path, text)
+            else:
+                self._write_events_txt(path, text)
+        except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "导出失败", str(exc))
             return
         self._log("INFO", f"运行日志已导出: {path}")

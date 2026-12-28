@@ -208,9 +208,11 @@ class DeviceModel:
                 value_type = (el.get("ValueType") or el.get("Type") or "").strip()
                 factor = self._float_attr(el, "Factor", 1.0)
                 if kind == "FIX":
-                    transcoe = self._float_attr(el, "Transcoe", 1.0)
-                    if factor == 1.0:
-                        factor = transcoe
+                    # 定值系数在转发时处理：优先取 XML Transcoe（转发系数），
+                    # 没有 Transcoe 属性时才回退 Factor。
+                    transcoe_attr = (el.get("Transcoe") or "").strip()
+                    if transcoe_attr:
+                        factor = self._float_attr(el, "Transcoe", factor)
                 access = (
                     parse_access(el.get("DataReference") or "")
                     if kind == "FIX"

@@ -34,7 +34,8 @@ build_exe.bat
 - 串口是 **电脑 USB-RS485 的 COM 口**，必须手动打开。
 - EB90 地址固定为 1，不显示地址选择；Modbus 模式地址默认 `0x15`，允许在顶部修改，写 `0x5001` 也会修改。
 - 报文监视只保留 `RX / TX`，RX 红色、TX 蓝色；去掉 ERR/ECHO。
-- 报文导出只做 TXT / Markdown，不要 CSV。
+- 报文监视与运行日志导出支持 TXT / Markdown / Word（`.docx`），不要 CSV；三种格式正文均为与 TXT 相同的逐行文本，**不要用表格样式**。Word 用纯标准库 `app/docx_export.py` 的 `write_lines_docx()` 生成，不引入第三方依赖；Word 正文保留颜色：报文的 RX 红色 `#D70015`、TX 蓝色 `#0062CC`，运行日志的“错误”红色 `#D70015`、“警告”橙色 `#B25000`。
+- 运行日志提示词：只有 `WARN` → `警告`、`ERR` → `错误` 用中文前缀；`INFO`/`MODEL`/`SKIP`/`SIM` 等普通日志前不加提示词。
 - 去掉高级工具栏、故障注入、模板编辑、录制响应等入口。
 - 去掉 XML 检查按钮和弹窗；XML 告警只显示在左侧标签/运行日志。
 - 不要 `data/templates.json`，不要依赖实物抓包；默认值来自协议规格书。
@@ -131,7 +132,7 @@ build_exe.bat
 - 整体为 macOS 浅色卡片风格（`app/ui_style.py`：浅灰底 `#F5F5F7`、白色圆角卡片、主色 `#007AFF`、合位 `#D70015` 红色加粗）。
 - 勾选框由 `MacVectorStyle` 矢量绘制（QSS 里不要加 `QCheckBox::indicator` 规则，否则会覆盖矢量绘制）；下拉/微调箭头用 64×64 超采样 PNG 缩放显示，兼顾高分屏清晰度。应用/打包图标由 `ensure_app_icon()` 生成多尺寸 ICO。
 - 顶部第二行：协议选择（显示名“通用充电机协议 / Modbus RTU”，内部数据仍为 `eb90`/`modbus`）、Modbus 地址、XML 文件名、加载 XML、自动应答。
-- 左侧：遥测/遥信/遥控/定值 四类（Modbus 也使用同一界面，不另起分类）；XML 摘要、告警、遥信模拟、电池模型。
+- 左侧：遥测/遥信/遥控/定值 四类（Modbus 也使用同一界面，不另起分类）；XML 摘要、告警、遥信模拟、电池模型。左侧**不要外层 QScrollArea 滚动条**，卡片从顶部紧贴排列、末尾加 stretch；遥信模拟列表高度固定缩小（约 180px 内），不要显示“勾选为合…”说明文字（仅保留勾选框 tooltip）。
 - 遥信模拟每行：复选框勾选状态=当前合/分，右侧徽标只显示 `合` / `分`（合红色加粗、分深色），不要改回“强制合/自动合”分类；按钮用普通白底深字按钮“全部置分”（不要用浅色 link 文字），不提供“已强制 N 项”标签。`_clear_yx_overrides()` 不能清空 `_modbus_yx_points` 映射。
 - 数据类型列表选中项用浅灰圆角底 `#E7E7ED` + 深色粗体字（不要蓝底，否则彩色图标看不清）。
 - 顶部表单标签用 `_field_label()` 固定宽度，剩余空间放最右 `addStretch(1)`，避免“协议:”等标签被拉伸导致文字与下拉框间距过大。
@@ -145,8 +146,10 @@ build_exe.bat
 - 右侧：EB90 风格表格；Modbus 的遥测/定值同样使用 9 列 `组/名称/偏移/长度/原始值(HEX)/原始值/系数/工程值/说明`，遥信/遥控按各自列显示。
 - Modbus 表格不显示“读写”列；EB90 的 `Access=` 说明也已移除。
 - 搜索、点格式（仅 EB90）、XML 告警。
-- 底部：报文监视（纯 HEX）+ 运行日志。
-- 电池参数：EB90 打开 `BatteryConfigDialog`；Modbus 打开 `ModbusConfigDialog`（30 项遥测/定值，可手动覆盖）。
+- 底部：报文监视（纯 HEX）+ 运行日志；右侧底部面板高度限制在 **190~270px**（默认比例约 440:270，`setMinimumHeight(190)` + `setMaximumHeight(270)`，大窗口下也不要撑出大片空白），`frame_view`/`event_view` 用 stretch=1 铺满标签页。
+- 报文监视用 `QTextCursor` 着色追加时，**只在已有内容时才在行前 `insertBlock()`**，最后一行后不能留空段落块，否则自动滚动到底会在下方露出一块空白。
+- 电池参数：EB90 打开 `BatteryConfigDialog`；Modbus 打开 `ModbusConfigDialog`（30 项遥测/定值，可手动覆盖）。两个对话框都分 **遥测 / 定值** 两个标签页，表格三列为 **名称 / 系数 / 配置值**（配置值按工程值填写，原始值 = 配置值 ÷ 系数）。
+- 系数语义：通用充电机协议（EB90）遥测系数取 XML `Factor`（采集时处理），定值系数取 XML `Transcoe`（转发时处理）；Modbus 遥测/定值系数均在转发时处理（遥测取 XML `Factor`，定值取代码内 `CONFIG_FACTORS` 规格/转发表系数），不使用 Modbus XML 的 `Transcoe`。
 - 不要恢复已删除的 `modbus_panel.py` 独立面板；当前界面已统一到 EB90 风格。
 
 ## 8. 打包与仓库
