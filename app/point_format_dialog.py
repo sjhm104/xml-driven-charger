@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from PySide6.QtWidgets import (
-    QComboBox,
     QDialog,
     QDoubleSpinBox,
     QFormLayout,
@@ -16,6 +15,7 @@ from PySide6.QtWidgets import (
 
 from app.device_model import Point
 from app.point_format import ALL_CODES, CODE_LABELS, PointFormat
+from app.ui_style import MacComboBox
 
 
 class PointFormatDialog(QDialog):
@@ -36,7 +36,7 @@ class PointFormatDialog(QDialog):
         )
 
         form = QFormLayout()
-        self.code_combo = QComboBox()
+        self.code_combo = MacComboBox()
         for code in ALL_CODES:
             self.code_combo.addItem(CODE_LABELS[code], code)
         index = self.code_combo.findData(current.code)

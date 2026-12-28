@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
-    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -76,6 +75,7 @@ from app.ui_style import (
     BLUE_TX,
     RED,
     TEXT_SECONDARY,
+    MacComboBox,
     apply_macos_theme,
     category_icons,
     mono_font,
@@ -191,7 +191,7 @@ class MainWindow(QMainWindow):
         top.setSpacing(6)
 
         top.addWidget(self._field_label("串口:"))
-        self.port_combo = QComboBox()
+        self.port_combo = MacComboBox()
         self.port_combo.setMinimumWidth(190)
         self.port_combo.setMaximumWidth(280)
         self.port_combo.setSizePolicy(
@@ -206,7 +206,7 @@ class MainWindow(QMainWindow):
 
         top.addSpacing(10)
         top.addWidget(self._field_label("波特率:"))
-        self.baud_combo = QComboBox()
+        self.baud_combo = MacComboBox()
         self.baud_combo.setFixedWidth(108)
         for baud in (9600, 19200, 38400, 57600, 115200):
             self.baud_combo.addItem(str(baud), baud)
@@ -236,9 +236,9 @@ class MainWindow(QMainWindow):
         top2.setSpacing(6)
 
         top2.addWidget(self._field_label("协议:"))
-        self.protocol_combo = QComboBox()
+        self.protocol_combo = MacComboBox()
         self.protocol_combo.setFixedWidth(150)
-        self.protocol_combo.addItem("EB90", "eb90")
+        self.protocol_combo.addItem("通用充电机协议", "eb90")
         self.protocol_combo.addItem("Modbus RTU", "modbus")
         top2.addWidget(self.protocol_combo)
 
@@ -401,7 +401,7 @@ class MainWindow(QMainWindow):
         self.modbus_format_label = self._field_label("状态格式:")
         self.modbus_format_label.setVisible(False)
         info_row.addWidget(self.modbus_format_label)
-        self.modbus_word_combo = QComboBox()
+        self.modbus_word_combo = MacComboBox()
         self.modbus_word_combo.addItem(
             "16位字（每16位合成一个字，高字节在前）", True
         )
@@ -463,9 +463,6 @@ class MainWindow(QMainWindow):
         frame_header.addWidget(legend)
         frame_header.addStretch(1)
         frame_header.addWidget(self._field_label("过滤:"))
-        self.frame_filter_combo = QComboBox()
-        self.frame_filter_combo.setMinimumWidth(86)
-        self.frame_filter_combo.addItems(["全部", "RX", "TX"])
         self.frame_filter_edit = QLineEdit()
         self.frame_filter_edit.setPlaceholderText("HEX")
         self.frame_filter_edit.setFixedWidth(170)
@@ -473,7 +470,6 @@ class MainWindow(QMainWindow):
         self.frame_autoscroll_cb.setChecked(True)
         self.export_frame_btn = QPushButton("导出...")
         self.clear_frame_btn = QPushButton("清空")
-        frame_header.addWidget(self.frame_filter_combo)
         frame_header.addWidget(self.frame_filter_edit)
         frame_header.addWidget(self.frame_autoscroll_cb)
         frame_header.addWidget(self.export_frame_btn)
@@ -559,7 +555,6 @@ class MainWindow(QMainWindow):
         self.format_btn.clicked.connect(self._edit_point_format)
         self.clear_frame_btn.clicked.connect(self._clear_frame_log)
         self.clear_event_btn.clicked.connect(self.event_view.clear)
-        self.frame_filter_combo.currentIndexChanged.connect(self._render_frame_log)
         self.frame_filter_edit.textChanged.connect(self._render_frame_log)
         self.export_frame_btn.clicked.connect(self._export_frames)
         self.export_event_btn.clicked.connect(self._export_events)
@@ -2840,9 +2835,6 @@ class MainWindow(QMainWindow):
             bar.setValue(bar.maximum())
 
     def _frame_filter_matches(self, record: dict) -> bool:
-        direction = self.frame_filter_combo.currentText()
-        if direction and direction != "全部" and record["tag"] != direction:
-            return False
         query = self.frame_filter_edit.text().strip().lower()
         if query and query not in record["text"].lower():
             return False
@@ -2882,9 +2874,7 @@ class MainWindow(QMainWindow):
             target = target.with_suffix(suffix)
         path = str(target)
 
-        direction = self.frame_filter_combo.currentText()
-        query = self.frame_filter_edit.text().strip()
-        filter_text = direction if not query else f"{direction} / {query}"
+        filter_text = self.frame_filter_edit.text().strip()
 
         try:
             if target.suffix.lower() == ".md":

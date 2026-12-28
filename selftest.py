@@ -1522,6 +1522,54 @@ def run_gui_selftest(check) -> bool:
             "窗口图标已设置且勾选框由矢量样式绘制（QSS 无位图覆盖规则）",
         )
 
+        # 协议下拉显示名称、报文监视过滤不再有 RX/TX 下拉、所有下拉弹窗在输入框下方
+        from PySide6.QtWidgets import QComboBox
+        check(
+            [win.protocol_combo.itemText(i) for i in range(win.protocol_combo.count())]
+            == ["通用充电机协议", "Modbus RTU"]
+            and [win.protocol_combo.itemData(i) for i in range(win.protocol_combo.count())]
+            == ["eb90", "modbus"],
+            "协议下拉显示为通用充电机协议 / Modbus RTU（内部值不变）",
+        )
+        check(
+            not hasattr(win, "frame_filter_combo")
+            and win._frame_filter_matches({"tag": "RX", "text": "EB 90 03 01 01 01 81"})
+            and win._frame_filter_matches({"tag": "TX", "text": "EB 90 05 01 81 01 00 00 85"})
+            and hasattr(win, "frame_filter_edit"),
+            "报文监视已移除全部/RX/TX 下拉过滤，仅保留 HEX 文本框过滤",
+        )
+        from PySide6.QtCore import QPoint
+
+        win.show()
+        app.processEvents()
+        popups_ok = True
+        combos = win.findChildren(QComboBox)
+        if not combos or not all(
+            type(c).__name__ == "MacComboBox" for c in combos
+        ):
+            popups_ok = False
+        for combo in combos:
+            if not combo.isVisibleTo(win) or combo.count() == 0:
+                continue
+            combo_top = combo.mapToGlobal(QPoint(0, 0))
+            combo.showPopup()
+            app.processEvents()
+            view = combo.view()
+            view_top = view.mapToGlobal(QPoint(0, 0))
+            if not (
+                view_top.y() >= combo_top.y() + combo.height()
+                and abs(view_top.x() - combo_top.x()) <= 2
+            ):
+                popups_ok = False
+            combo.hidePopup()
+            app.processEvents()
+        win.hide()
+        app.processEvents()
+        check(
+            popups_ok,
+            "所有下拉框均为 MacComboBox 且弹窗显示在输入框下方不覆盖输入框",
+        )
+
         # EB90 伪长头残帧在超时后被清理，随后真实帧能正常解析
         real_req = FrameCodec.build(1, 0x01, 0x01)
         win.protocol_mode = "eb90"

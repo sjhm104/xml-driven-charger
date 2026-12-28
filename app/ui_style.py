@@ -6,10 +6,11 @@ from pathlib import Path
 import struct
 import tempfile
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QGuiApplication,
     QIcon,
     QImage,
     QLinearGradient,
@@ -22,6 +23,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QProxyStyle,
     QStyle,
     QStyleFactory,
@@ -134,6 +136,36 @@ class MacVectorStyle(QProxyStyle):
         ):
             return 16
         return super().pixelMetric(metric, option, widget)
+
+
+class MacComboBox(QComboBox):
+    """下拉弹窗固定在输入框正下方；下方空间不足时翻到输入框上方。
+
+    Qt 应用 QSS 后会把非可编辑 QComboBox 的弹窗变成菜单式并覆盖输入框，
+    这里在 showPopup 后重新定位弹窗容器。
+    """
+
+    def showPopup(self) -> None:
+        super().showPopup()
+        container = self.view().window()
+        if container is None or not container.isVisible():
+            return
+        combo_top_left = self.mapToGlobal(QPoint(0, 0))
+        combo_bottom_left = self.mapToGlobal(QPoint(0, self.height()))
+        target_y = combo_bottom_left.y()
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            if target_y + container.height() > available.bottom() + 1:
+                above_y = combo_top_left.y() - container.height()
+                if above_y >= available.top():
+                    target_y = above_y
+        current = container.mapToGlobal(QPoint(0, 0))
+        if (
+            abs(current.x() - combo_bottom_left.x()) > 1
+            or abs(current.y() - target_y) > 1
+        ):
+            container.move(combo_bottom_left.x(), target_y)
 
 
 def _draw_app_icon(painter: QPainter, size: int) -> None:
